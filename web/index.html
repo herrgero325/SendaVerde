@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>SendaVerde · América</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="styles.css?v=20" />
+  <link rel="stylesheet" href="styles.css?v=21" />
 </head>
 <body>
   <div id="map"></div>
@@ -18,7 +18,10 @@
         <span class="brand-title">SendaVerde</span>
         <span class="brand-city">América</span>
       </div>
-      <span class="brand-by">por Belfiori y Asociados</span>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="brand-by">Desarrollado por Herrgero</span>
+        <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer" style="font-size:0.68rem;font-weight:700;color:#fde047;text-decoration:none;background:rgba(250,204,21,0.14);border:1px solid rgba(250,204,21,0.35);padding:1px 6px;border-radius:999px;">☕ Cafecito</a>
+      </div>
     </div>
 
     <div class="top-actions">
@@ -169,14 +172,14 @@
     </button>
   </div>
 
-  <!-- Modal de Registro e Inicio de Sesión (Vecino Verificado) -->
+  <!-- Modal de Registro e Inicio de Sesión con Verificación por Correo -->
   <div id="modal-login-gmail" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">👤 Cuenta de Vecino · América</span>
       <button class="btn-close" onclick="cerrarModalLogin()">✕</button>
     </div>
     <p class="modal-desc">
-      El mapa, las rutas y Emergencias son libres. Iniciá sesión o creá tu cuenta para reportar sombra, poda o calles anegadas.
+      El mapa, las rutas y Emergencias son libres. Creá tu usuario y verificá tu correo para enviar reportes vecinales.
     </p>
     <div id="zona-estado-usuario"></div>
   </div>
@@ -211,7 +214,7 @@
     <button id="drawer-btn-ir" class="btn-ir-aqui">🧭 Cómo llegar por la sombra</button>
   </div>
 
-  <!-- Inspector al tocar una cuadra (Incluye Salida A / Destino B / Sombra / Agua) -->
+  <!-- Inspector al tocar una cuadra -->
   <div id="inspector-punto" class="floating-modal oculto"></div>
 
   <!-- Toast de mensajes discretos -->
@@ -258,10 +261,17 @@
     </div>
 
     <div id="burbuja-ruta" class="ruta-compacta oculto"></div>
+
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);font-size:0.7rem;color:#94a3b8;">
+      <span>Desarrollado por <strong style="color:#e2e8f0;">Herrgero</strong></span>
+      <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer" style="color:#fde047;font-weight:700;text-decoration:none;">
+        ☕ Invitame un cafecito
+      </a>
+    </div>
   </section>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=20"></script>
+  <script src="app.js?v=21"></script>
 </body>
 </html>

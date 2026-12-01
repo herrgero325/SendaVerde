@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime
@@ -29,8 +30,12 @@ SECRET_FILE = DB_PATH.parent / ".jwt_secret"
 GRAFO_PATH = ROOT_DIR / "web" / "grafo_america.json"
 COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "SendaVerde América <onboarding@resend.dev>").strip()
+
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
 TOKEN_TTL_SEC = 30 * 24 * 3600  # 30 días
+OTP_TTL_MS = 15 * 60 * 1000     # 15 minutos
 DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
 BOUNDS_AMERICA = {
     "min_lat": -35.53,
@@ -39,9 +44,13 @@ BOUNDS_AMERICA = {
     "max_lon": -62.92,
 }
 
-# Catálogos válidos cargados una sola vez en memoria
 ARISTAS_VALIDAS: dict[str, dict] = {}
 COMERCIOS_VALIDOS: set[str] = set()
+
+EMAIL_REGEX = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
+USERNAME_REGEX = re.compile(r"^[a-zA-Z0-9_.-]{3,24}$")
+ID_REGEX = re.compile(r"^[a-zA-Z0-9_.:-]{1,80}$")
+OTP_REGEX = re.compile(r"^\d{6}$")
 
 
 def obtener_clave_secreta() -> bytes:
@@ -70,9 +79,74 @@ def verificar_password(password: str, hash_guardado: str, salt_hex: str) -> bool
     return hmac.compare_digest(dk_hex, hash_guardado)
 
 
-def crear_token_vecino(email: str) -> str:
+def hashear_otp(email: str, codigo: str) -> str:
+    msg = f"{email.lower()}:{codigo}".encode("utf-8")
+    return hmac.new(SECRET_KEY, msg, hashlib.sha256).hexdigest()
+
+
+def enviar_codigo_verificacion_resend(email_destino: str, username: str, codigo: str) -> None:
+    if not RESEND_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="El servicio de correo aún no tiene configurada la variable RESEND_API_KEY en el servidor.",
+        )
+
+    html_body = f"""
+    <div style="font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:0 auto;padding:20px;background:#0f172a;color:#f8fafc;border-radius:14px;">
+      <h2 style="margin:0 0 8px;color:#34d399;">🌿 SendaVerde · América</h2>
+      <p style="margin:0 0 14px;color:#cbd5e1;font-size:14px;">
+        Hola <strong>{username}</strong>, usá este código para verificar tu cuenta de vecino y habilitar tus reportes en el mapa:
+      </p>
+      <div style="background:#1e293b;border:1px solid #34d399;border-radius:10px;padding:14px;text-align:center;font-size:28px;font-weight:800;letter-spacing:6px;color:#ffffff;">
+        {codigo}
+      </div>
+      <p style="margin:14px 0 0;color:#94a3b8;font-size:12px;">
+        El código vence en 15 minutos. Si no creaste esta cuenta, ignorá este correo.
+      </p>
+    </div>
+    """
+
+    payload = json.dumps(
+        {
+            "from": RESEND_FROM_EMAIL,
+            "to": [email_destino],
+            "subject": f"{codigo} es tu código de verificación · SendaVerde América",
+            "html": html_body,
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": "SendaVerdeAmerica/1.4",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status not in (200, 201):
+                raise HTTPException(status_code=502, detail="No se pudo enviar el correo de verificación.")
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Error al enviar el código por correo ({e.code}). Revisá el remitente en Resend.",
+        ) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail="Error de red al conectar con el proveedor de correo.",
+        ) from e
+
+
+def crear_token_vecino(email: str, username: str) -> str:
     payload = {
         "sub": email,
+        "usr": username,
         "exp": int(time.time()) + TOKEN_TTL_SEC,
         "nonce": secrets.token_hex(8),
     }
@@ -82,7 +156,7 @@ def crear_token_vecino(email: str) -> str:
     return f"{b64}.{sig}"
 
 
-def verificar_token_vecino(token: str) -> Optional[str]:
+def verificar_token_vecino(token: str) -> Optional[dict]:
     try:
         parts = token.strip().split(".")
         if len(parts) != 2:
@@ -96,7 +170,10 @@ def verificar_token_vecino(token: str) -> Optional[str]:
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
         email = str(payload.get("sub", "")).strip().lower()
-        return email if EMAIL_REGEX.match(email) else None
+        username = str(payload.get("usr", "")).strip()
+        if not EMAIL_REGEX.match(email):
+            return None
+        return {"email": email, "username": username or email.split("@")[0]}
     except Exception:
         return None
 
@@ -132,12 +209,26 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS usuarios (
                 email TEXT PRIMARY KEY,
+                username TEXT DEFAULT '',
                 password_hash TEXT NOT NULL,
                 salt TEXT NOT NULL,
+                verificado INTEGER NOT NULL DEFAULT 0,
+                otp_hash TEXT DEFAULT '',
+                otp_expira_ms INTEGER DEFAULT 0,
                 creado_ms INTEGER NOT NULL
             )
             """
         )
+        u_cols = {row[1] for row in conn.execute("PRAGMA table_info(usuarios)").fetchall()}
+        if "username" not in u_cols:
+            conn.execute("ALTER TABLE usuarios ADD COLUMN username TEXT DEFAULT ''")
+        if "verificado" not in u_cols:
+            conn.execute("ALTER TABLE usuarios ADD COLUMN verificado INTEGER NOT NULL DEFAULT 0")
+        if "otp_hash" not in u_cols:
+            conn.execute("ALTER TABLE usuarios ADD COLUMN otp_hash TEXT DEFAULT ''")
+        if "otp_expira_ms" not in u_cols:
+            conn.execute("ALTER TABLE usuarios ADD COLUMN otp_expira_ms INTEGER DEFAULT 0")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS reportes_sombra (
@@ -150,11 +241,10 @@ def init_db() -> None:
             )
             """
         )
-        # Migración suave si la tabla ya existía sin columnas de hora/elevación
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(reportes_sombra)").fetchall()}
-        if "hora_reporte" not in cols:
+        s_cols = {row[1] for row in conn.execute("PRAGMA table_info(reportes_sombra)").fetchall()}
+        if "hora_reporte" not in s_cols:
             conn.execute("ALTER TABLE reportes_sombra ADD COLUMN hora_reporte TEXT DEFAULT ''")
-        if "elevacion_solar" not in cols:
+        if "elevacion_solar" not in s_cols:
             conn.execute("ALTER TABLE reportes_sombra ADD COLUMN elevacion_solar REAL DEFAULT 45.0")
 
         conn.execute(
@@ -228,20 +318,14 @@ def calcular_geometria_solar_america(dt_local: datetime) -> tuple[float, float]:
 
 
 def despejar_densidad_copa_base(sombra_percibida: float, azimut_calle: float, dt_local: datetime) -> tuple[float, float]:
-    """
-    Invierte la proyección solar del momento del reporte para almacenar la densidad
-    real de copa arbórea (0.05..0.95) y evitar sesgos por sombra larga de mañana/tarde.
-    """
     elevacion, azimut_sol = calcular_geometria_solar_america(dt_local)
     if elevacion <= 4.0:
-        # De noche no hay proyección solar; se guarda un ajuste moderado
         return round(max(0.05, min(0.95, sombra_percibida)), 2), round(elevacion, 1)
 
     elev_rad = math.radians(max(8.0, elevacion))
     diff_ang = abs(((azimut_sol - azimut_calle + 180.0) % 180.0) - 90.0)
     factor_perp = math.sin(math.radians(diff_ang))
 
-    # Búsqueda directa por punto fijo del valor de densidad_copa que produce sombra_percibida a esta hora
     copa = max(0.05, min(0.95, sombra_percibida))
     for _ in range(6):
         altura_copa = 3.0 + copa * 9.0
@@ -252,36 +336,47 @@ def despejar_densidad_copa_base(sombra_percibida: float, azimut_calle: float, dt
     return round(copa, 2), round(elevacion, 1)
 
 
-EMAIL_REGEX = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
-ID_REGEX = re.compile(r"^[a-zA-Z0-9_.:-]{1,80}$")
-
-
-def exigir_vecino_autenticado(authorization: Optional[str] = Header(default=None)) -> str:
+def exigir_vecino_autenticado(authorization: Optional[str] = Header(default=None)) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Debés iniciar sesión con tu cuenta para enviar reportes.",
+            detail="Debés iniciar sesión con tu cuenta verificada para enviar reportes.",
         )
     token = authorization[7:].strip()
-    email = verificar_token_vecino(token)
-    if not email:
+    datos = verificar_token_vecino(token)
+    if not datos:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tu sesión venció o es inválida. Volvé a ingresar.",
         )
     with get_db() as conn:
-        row = conn.execute("SELECT email FROM usuarios WHERE email = ?", (email,)).fetchone()
-        if not row:
+        row = conn.execute(
+            "SELECT email, username, verificado FROM usuarios WHERE email = ?",
+            (datos["email"],),
+        ).fetchone()
+        if not row or int(row["verificado"]) != 1:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Usuario no registrado.",
+                detail="Cuenta no verificada.",
             )
-    return email
+        return {
+            "email": row["email"],
+            "username": row["username"] or datos["username"],
+        }
 
 
-class AuthVecinoIn(BaseModel):
+class RegisterVecinoIn(BaseModel):
+    username: str = Field(..., min_length=3, max_length=24)
     email: str = Field(..., min_length=5, max_length=100)
     password: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def validar_username(cls, v: str) -> str:
+        usr = v.strip()
+        if not USERNAME_REGEX.match(usr):
+            raise ValueError("El usuario debe tener 3 a 24 caracteres (letras, números, punto o guion bajo).")
+        return usr
 
     @field_validator("email")
     @classmethod
@@ -290,6 +385,44 @@ class AuthVecinoIn(BaseModel):
         if not EMAIL_REGEX.match(email):
             raise ValueError("Ingresá un correo electrónico válido.")
         return email
+
+
+class VerifyOtpIn(BaseModel):
+    email: str = Field(..., min_length=5, max_length=100)
+    codigo: str = Field(..., min_length=6, max_length=6)
+
+    @field_validator("email")
+    @classmethod
+    def validar_email(cls, v: str) -> str:
+        email = v.strip().lower()
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("Correo inválido.")
+        return email
+
+    @field_validator("codigo")
+    @classmethod
+    def validar_codigo(cls, v: str) -> str:
+        cod = v.strip()
+        if not OTP_REGEX.match(cod):
+            raise ValueError("El código debe tener 6 dígitos numéricos.")
+        return cod
+
+
+class ResendOtpIn(BaseModel):
+    email: str = Field(..., min_length=5, max_length=100)
+
+    @field_validator("email")
+    @classmethod
+    def validar_email(cls, v: str) -> str:
+        email = v.strip().lower()
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("Correo inválido.")
+        return email
+
+
+class LoginVecinoIn(BaseModel):
+    identificador: str = Field(..., min_length=3, max_length=100)
+    password: str = Field(..., min_length=6, max_length=128)
 
 
 class ReporteAguaIn(BaseModel):
@@ -367,7 +500,7 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.3.0",
+    version="1.4.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -415,52 +548,171 @@ def health_check(request: Request):
         "status": "ok",
         "aristas_cargadas": len(ARISTAS_VALIDAS),
         "comercios_cargados": len(COMERCIOS_VALIDOS),
+        "resend_configurado": bool(RESEND_API_KEY),
     }
 
 
 @app.post("/api/auth/register")
 @limiter.limit("5/minute")
-def registrar_vecino(request: Request, payload: AuthVecinoIn):
+def registrar_vecino(request: Request, payload: RegisterVecinoIn):
     ahora_ms = int(time.time() * 1000)
+    codigo = f"{secrets.randbelow(1_000_000):06d}"
+    otp_hash = hashear_otp(payload.email, codigo)
+    otp_expira = ahora_ms + OTP_TTL_MS
+
     with get_db() as conn:
-        existente = conn.execute("SELECT email FROM usuarios WHERE email = ?", (payload.email,)).fetchone()
-        if existente:
+        existente_email = conn.execute(
+            "SELECT email, verificado FROM usuarios WHERE email = ?",
+            (payload.email,),
+        ).fetchone()
+        if existente_email and int(existente_email["verificado"]) == 1:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Ese correo ya está registrado. Usá 'Iniciar sesión'.",
+                detail="Ese correo ya está registrado y verificado. Usá 'Iniciar sesión'.",
             )
+
+        existente_user = conn.execute(
+            "SELECT email FROM usuarios WHERE LOWER(username) = LOWER(?) AND email != ?",
+            (payload.username, payload.email),
+        ).fetchone()
+        if existente_user:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ese nombre de usuario ya está en uso. Elegí otro.",
+            )
+
         pwd_hash, salt_hex = hashear_password(payload.password)
+
+        # Enviar código antes de confirmar registro definitivo
+        enviar_codigo_verificacion_resend(payload.email, payload.username, codigo)
+
         conn.execute(
-            "INSERT INTO usuarios (email, password_hash, salt, creado_ms) VALUES (?, ?, ?, ?)",
-            (payload.email, pwd_hash, salt_hex, ahora_ms),
+            """
+            INSERT INTO usuarios (email, username, password_hash, salt, verificado, otp_hash, otp_expira_ms, creado_ms)
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+            ON CONFLICT(email) DO UPDATE SET
+                username = excluded.username,
+                password_hash = excluded.password_hash,
+                salt = excluded.salt,
+                verificado = 0,
+                otp_hash = excluded.otp_hash,
+                otp_expira_ms = excluded.otp_expira_ms
+            """,
+            (payload.email, payload.username, pwd_hash, salt_hex, otp_hash, otp_expira, ahora_ms),
         )
 
-    token = crear_token_vecino(payload.email)
-    return {"ok": True, "email": payload.email, "token": token}
+    return {
+        "ok": True,
+        "requiere_verificacion": True,
+        "email": payload.email,
+        "username": payload.username,
+    }
+
+
+@app.post("/api/auth/verify-otp")
+@limiter.limit("10/minute")
+def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
+    ahora_ms = int(time.time() * 1000)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT email, username, verificado, otp_hash, otp_expira_ms FROM usuarios WHERE email = ?",
+            (payload.email,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No encontramos ese registro.")
+
+        if int(row["verificado"]) == 1:
+            usr = row["username"] or payload.email.split("@")[0]
+            return {"ok": True, "email": payload.email, "username": usr, "token": crear_token_vecino(payload.email, usr)}
+
+        if int(row["otp_expira_ms"] or 0) < ahora_ms:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El código venció. Tocá 'Reenviar código'.",
+            )
+
+        esperado = hashear_otp(payload.email, payload.codigo)
+        if not hmac.compare_digest(esperado, row["otp_hash"] or ""):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Código incorrecto. Revisá tu correo.",
+            )
+
+        usr = row["username"] or payload.email.split("@")[0]
+        conn.execute(
+            "UPDATE usuarios SET verificado = 1, otp_hash = '', otp_expira_ms = 0 WHERE email = ?",
+            (payload.email,),
+        )
+
+    token = crear_token_vecino(payload.email, usr)
+    return {"ok": True, "email": payload.email, "username": usr, "token": token}
+
+
+@app.post("/api/auth/resend-otp")
+@limiter.limit("3/minute")
+def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
+    ahora_ms = int(time.time() * 1000)
+    codigo = f"{secrets.randbelow(1_000_000):06d}"
+    otp_hash = hashear_otp(payload.email, codigo)
+    otp_expira = ahora_ms + OTP_TTL_MS
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT email, username, verificado FROM usuarios WHERE email = ?",
+            (payload.email,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Correo no encontrado.")
+        if int(row["verificado"]) == 1:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La cuenta ya está verificada.")
+
+        usr = row["username"] or payload.email.split("@")[0]
+        enviar_codigo_verificacion_resend(payload.email, usr, codigo)
+        conn.execute(
+            "UPDATE usuarios SET otp_hash = ?, otp_expira_ms = ? WHERE email = ?",
+            (otp_hash, otp_expira, payload.email),
+        )
+
+    return {"ok": True}
 
 
 @app.post("/api/auth/login")
 @limiter.limit("8/minute")
-def login_vecino(request: Request, payload: AuthVecinoIn):
+def login_vecino(request: Request, payload: LoginVecinoIn):
+    ident = payload.identificador.strip()
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT email, password_hash, salt FROM usuarios WHERE email = ?",
-            (payload.email,),
-        ).fetchone()
+        if "@" in ident:
+            row = conn.execute(
+                "SELECT email, username, password_hash, salt, verificado FROM usuarios WHERE email = ?",
+                (ident.lower(),),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT email, username, password_hash, salt, verificado FROM usuarios WHERE LOWER(username) = LOWER(?)",
+                (ident,),
+            ).fetchone()
+
         if not row or not verificar_password(payload.password, row["password_hash"], row["salt"]):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Correo o contraseña incorrectos.",
+                detail="Usuario/correo o contraseña incorrectos.",
             )
 
-    token = crear_token_vecino(payload.email)
-    return {"ok": True, "email": payload.email, "token": token}
+        if int(row["verificado"]) != 1:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"PENDIENTE_OTP:{row['email']}",
+            )
+
+        usr = row["username"] or row["email"].split("@")[0]
+        token = crear_token_vecino(row["email"], usr)
+        return {"ok": True, "email": row["email"], "username": usr, "token": token}
 
 
 @app.get("/api/auth/me")
 @limiter.limit("30/minute")
-def perfil_vecino(request: Request, email: str = Depends(exigir_vecino_autenticado)):
-    return {"ok": True, "email": email}
+def perfil_vecino(request: Request, usuario: dict = Depends(exigir_vecino_autenticado)):
+    return {"ok": True, "email": usuario["email"], "username": usuario["username"]}
 
 
 @app.get("/api/alerta-smn")
@@ -469,7 +721,7 @@ def proxy_alerta_smn(request: Request):
     try:
         req = urllib.request.Request(
             "https://ws.smn.gob.ar/alerts/type/AL",
-            headers={"User-Agent": "SendaVerdeAmerica/1.3"},
+            headers={"User-Agent": "SendaVerdeAmerica/1.4"},
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -538,7 +790,7 @@ def obtener_estado(request: Request):
 def reportar_agua(
     request: Request,
     payload: ReporteAguaIn,
-    email_autor: str = Depends(exigir_vecino_autenticado),
+    usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     ahora_ms = int(time.time() * 1000)
     expira_ms = ahora_ms + DURACION_ANEGAMIENTO_MS
@@ -565,7 +817,7 @@ def reportar_agua(
                 payload.lat,
                 payload.lon,
                 json.dumps(coords_seguras),
-                email_autor,
+                usuario["username"],
                 expira_ms,
             ),
         )
@@ -586,7 +838,7 @@ def reportar_agua(
 def confirmar_anegamiento(
     request: Request,
     arista_id: str,
-    email_autor: str = Depends(exigir_vecino_autenticado),
+    usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     if not ID_REGEX.match(arista_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
@@ -595,7 +847,7 @@ def confirmar_anegamiento(
     with get_db() as conn:
         cur = conn.execute(
             "UPDATE anegamientos_activos SET expira_ms = ?, autor = ? WHERE arista_id = ?",
-            (nuevo_expira, email_autor, arista_id),
+            (nuevo_expira, usuario["username"], arista_id),
         )
         if cur.rowcount == 0:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte no encontrado")
@@ -615,7 +867,7 @@ def confirmar_anegamiento(
 def marcar_bajo_agua(
     request: Request,
     arista_id: str,
-    email_autor: str = Depends(exigir_vecino_autenticado),
+    usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     if not ID_REGEX.match(arista_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
@@ -630,7 +882,7 @@ def marcar_bajo_agua(
 def reportar_clima(
     request: Request,
     payload: ReporteClimaIn,
-    email_autor: str = Depends(exigir_vecino_autenticado),
+    usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     ahora_ms = int(time.time() * 1000)
     with get_db() as conn:
@@ -643,7 +895,7 @@ def reportar_clima(
                 autor = excluded.autor,
                 actualizado_ms = excluded.actualizado_ms
             """,
-            (payload.comercio_id, payload.estado, email_autor, ahora_ms),
+            (payload.comercio_id, payload.estado, usuario["username"], ahora_ms),
         )
     return {"ok": True}
 
@@ -653,7 +905,7 @@ def reportar_clima(
 def reportar_sombra(
     request: Request,
     payload: ReporteSombraIn,
-    email_autor: str = Depends(exigir_vecino_autenticado),
+    usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     ahora_ms = int(time.time() * 1000)
     dt_local = datetime.now(TZ_AR)
@@ -678,7 +930,7 @@ def reportar_sombra(
                 hora_reporte = excluded.hora_reporte,
                 elevacion_solar = excluded.elevacion_solar
             """,
-            (payload.arista_id, copa_ajustada, email_autor, ahora_ms, hora_str, elevacion_actual),
+            (payload.arista_id, copa_ajustada, usuario["username"], ahora_ms, hora_str, elevacion_actual),
         )
     return {
         "ok": True,

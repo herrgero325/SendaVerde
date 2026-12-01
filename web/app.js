@@ -35,13 +35,14 @@ let esDiaMeteorologico = 1;
 let alertaSMNActiva = { nivel: "ninguna", texto: "Sin alerta registrada" };
 let estadoSolar = { elevacion: 45, azimut: 0, esDeNocheReal: false, modoEfectivoNoche: false, texto: "" };
 
-// Sesión autenticada con token Bearer real
+// Sesión autenticada con token Bearer real y username
 let usuarioVecino = JSON.parse(localStorage.getItem("sendaverde_usuario") || "null");
 if (usuarioVecino && !usuarioVecino.token) {
   usuarioVecino = null;
   localStorage.removeItem("sendaverde_usuario");
 }
-let modoAuthModal = "login"; // "login" | "register"
+let modoAuthModal = "login"; // "login" | "register" | "verify"
+let emailPendienteOTP = "";
 let accionPendienteTrasLogin = null;
 
 let reportesVecinos = JSON.parse(localStorage.getItem("sendaverde_reportes") || "{}");
@@ -146,7 +147,7 @@ class MinHeap {
   }
 }
 
-function mostrarToast(texto, duracionMs = 3600) {
+function mostrarToast(texto, duracionMs = 3800) {
   const el = document.getElementById("toast-mensaje");
   if (!el) return;
   el.textContent = texto;
@@ -485,12 +486,12 @@ async function cargarNoticiasClimaticasArgentina() {
   `;
 }
 
-// --- AUTENTICACIÓN REAL CON USUARIO Y CONTRASEÑA ---
+// --- AUTENTICACIÓN REAL CON USUARIO + EMAIL + CONTRASEÑA + OTP ---
 function actualizarUIUsuario() {
   const btn = document.getElementById("btn-usuario-gmail");
   if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
-    const alias = usuarioVecino.email.split("@")[0];
-    btn.textContent = `✅ ${alias}`;
+    const nombreVisible = usuarioVecino.username || usuarioVecino.email.split("@")[0];
+    btn.textContent = `✅ @${nombreVisible}`;
     btn.classList.add("verificado");
   } else {
     btn.textContent = "👤 Ingresar";
@@ -518,89 +519,161 @@ function abrirModalLogin() {
   modal.classList.remove("oculto");
 
   if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
+    const usr = usuarioVecino.username || usuarioVecino.email.split("@")[0];
     zona.innerHTML = `
       <div style="background:rgba(16,185,129,0.16);border:1px solid #34d399;padding:10px;border-radius:12px;font-size:0.82rem;margin-bottom:8px;">
-        ✅ Sesión activa como <strong>${escapeHTML(usuarioVecino.email)}</strong><br>
-        <span style="color:#94a3b8;font-size:0.74rem;">Podés reportar sombra, poda, climatización y calles anegadas.</span>
+        ✅ Sesión verificada como <strong>@${escapeHTML(usr)}</strong><br>
+        <span style="color:#94a3b8;font-size:0.74rem;">${escapeHTML(usuarioVecino.email)}</span>
       </div>
       <button class="btn-reporte" style="width:100%;" onclick="cerrarSesionVecino()">Cerrar sesión</button>
     `;
-  } else {
-    const esRegistro = modoAuthModal === "register";
-    zona.innerHTML = `
-      <div class="sub-criterio" style="margin-bottom:10px;">
-        <button type="button" class="sub-btn ${!esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('login')">Iniciar sesión</button>
-        <button type="button" class="sub-btn ${esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('register')">Crear cuenta</button>
-      </div>
-      <div class="input-box" style="margin-bottom:8px;">
-        <input type="email" id="input-auth-email" placeholder="tu.correo@ejemplo.com" autocomplete="email" maxlength="100" />
-      </div>
-      <div class="input-box" style="margin-bottom:8px;">
-        <input type="password" id="input-auth-password" placeholder="Contraseña (mínimo 6 caracteres)" autocomplete="${esRegistro ? "new-password" : "current-password"}" maxlength="128" />
-      </div>
-      ${
-        esRegistro
-          ? `<div class="input-box" style="margin-bottom:8px;">
-               <input type="password" id="input-auth-password2" placeholder="Repetí tu contraseña" autocomplete="new-password" maxlength="128" />
-             </div>`
-          : ""
-      }
-      <button id="btn-submit-auth" class="btn-ir-aqui" style="margin-top:4px;" onclick="enviarFormularioAuth()">
-        ${esRegistro ? "📝 Registrarme y entrar" : "🔐 Iniciar sesión"}
-      </button>
-    `;
+    return;
   }
+
+  if (modoAuthModal === "verify") {
+    zona.innerHTML = `
+      <div style="background:rgba(56,189,248,0.14);border:1px solid #38bdf8;padding:10px;border-radius:12px;font-size:0.8rem;margin-bottom:10px;color:#e0f2fe;">
+        📧 Enviamos un código de 6 dígitos a <strong>${escapeHTML(emailPendienteOTP)}</strong>. Revisá tu bandeja de entrada o spam.
+      </div>
+      <div class="input-box" style="margin-bottom:8px;">
+        <input type="text" id="input-auth-otp" placeholder="Código de 6 dígitos (ej: 482910)" inputmode="numeric" maxlength="6" style="letter-spacing:4px;font-weight:700;text-align:center;" />
+      </div>
+      <button id="btn-submit-otp" class="btn-ir-aqui" style="margin-top:4px;" onclick="verificarCodigoOTP()">
+        ✅ Confirmar código y activar cuenta
+      </button>
+      <div style="display:flex;justify-content:space-between;margin-top:8px;">
+        <button type="button" class="btn-reporte" style="font-size:0.74rem;" onclick="reenviarCodigoOTP()">↻ Reenviar código</button>
+        <button type="button" class="btn-reporte" style="font-size:0.74rem;" onclick="cambiarModoAuth('register')">← Volver</button>
+      </div>
+    `;
+    return;
+  }
+
+  const esRegistro = modoAuthModal === "register";
+  zona.innerHTML = `
+    <div class="sub-criterio" style="margin-bottom:10px;">
+      <button type="button" class="sub-btn ${!esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('login')">Iniciar sesión</button>
+      <button type="button" class="sub-btn ${esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('register')">Crear cuenta</button>
+    </div>
+    ${
+      esRegistro
+        ? `<div class="input-box" style="margin-bottom:8px;">
+             <input type="text" id="input-auth-username" placeholder="Nombre de usuario (ej: Herrgero)" autocomplete="username" maxlength="24" />
+           </div>
+           <div class="input-box" style="margin-bottom:8px;">
+             <input type="email" id="input-auth-email" placeholder="tu.correo@gmail.com" autocomplete="email" maxlength="100" />
+           </div>`
+        : `<div class="input-box" style="margin-bottom:8px;">
+             <input type="text" id="input-auth-ident" placeholder="Usuario o correo electrónico" autocomplete="username" maxlength="100" />
+           </div>`
+    }
+    <div class="input-box" style="margin-bottom:8px;">
+      <input type="password" id="input-auth-password" placeholder="Contraseña (mínimo 6 caracteres)" autocomplete="${esRegistro ? "new-password" : "current-password"}" maxlength="128" />
+    </div>
+    ${
+      esRegistro
+        ? `<div class="input-box" style="margin-bottom:8px;">
+             <input type="password" id="input-auth-password2" placeholder="Repetí tu contraseña" autocomplete="new-password" maxlength="128" />
+           </div>`
+        : ""
+    }
+    <button id="btn-submit-auth" class="btn-ir-aqui" style="margin-top:4px;" onclick="enviarFormularioAuth()">
+      ${esRegistro ? "📧 Enviar código de verificación" : "🔐 Iniciar sesión"}
+    </button>
+  `;
 }
 
 window.enviarFormularioAuth = async function () {
-  const email = (document.getElementById("input-auth-email")?.value || "").trim().toLowerCase();
   const password = document.getElementById("input-auth-password")?.value || "";
-  const regexEmail = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
-
-  if (!regexEmail.test(email) || email.length > 100) {
-    mostrarToast("⚠️ Ingresá un correo electrónico válido.");
-    return;
-  }
   if (password.length < 6) {
     mostrarToast("⚠️ La contraseña debe tener al menos 6 caracteres.");
     return;
-  }
-
-  if (modoAuthModal === "register") {
-    const password2 = document.getElementById("input-auth-password2")?.value || "";
-    if (password !== password2) {
-      mostrarToast("⚠️ Las contraseñas no coinciden.");
-      return;
-    }
   }
 
   const btn = document.getElementById("btn-submit-auth");
   if (btn) btn.disabled = true;
 
   try {
-    const endpoint = modoAuthModal === "register" ? "/api/auth/register" : "/api/auth/login";
-    const res = await fetch(`${API_BASE}${endpoint}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password })
-    });
-    const data = await res.json();
+    if (modoAuthModal === "register") {
+      const username = (document.getElementById("input-auth-username")?.value || "").trim();
+      const email = (document.getElementById("input-auth-email")?.value || "").trim().toLowerCase();
+      const password2 = document.getElementById("input-auth-password2")?.value || "";
 
-    if (!res.ok) {
-      mostrarToast("⚠️ " + (data.detail || "No se pudo completar el acceso."));
+      if (!/^[a-zA-Z0-9_.-]{3,24}$/.test(username)) {
+        mostrarToast("⚠️ El usuario debe tener 3 a 24 caracteres (letras, números, punto o _).");
+        if (btn) btn.disabled = false;
+        return;
+      }
+      if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(email)) {
+        mostrarToast("⚠️ Ingresá un correo electrónico válido.");
+        if (btn) btn.disabled = false;
+        return;
+      }
+      if (password !== password2) {
+        mostrarToast("⚠️ Las contraseñas no coinciden.");
+        if (btn) btn.disabled = false;
+        return;
+      }
+
+      const res = await fetch(`${API_BASE}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, email, password })
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        mostrarToast("⚠️ " + (data.detail || "No se pudo iniciar el registro."));
+        if (btn) btn.disabled = false;
+        return;
+      }
+
+      emailPendienteOTP = data.email;
+      modoAuthModal = "verify";
+      abrirModalLogin();
+      mostrarToast("📧 Código enviado. Revisá tu casilla de correo.");
+      return;
+    }
+
+    // Modo login
+    const identificador = (document.getElementById("input-auth-ident")?.value || "").trim();
+    if (!identificador) {
+      mostrarToast("⚠️ Ingresá tu usuario o correo.");
       if (btn) btn.disabled = false;
       return;
     }
 
-    usuarioVecino = { email: data.email, token: data.token, fecha: Date.now() };
+    const res = await fetch(`${API_BASE}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identificador, password })
+    });
+    const data = await res.json();
+
+    if (!res.ok) {
+      const detalle = String(data.detail || "");
+      if (detalle.startsWith("PENDIENTE_OTP:")) {
+        emailPendienteOTP = detalle.split(":")[1];
+        modoAuthModal = "verify";
+        abrirModalLogin();
+        mostrarToast("📧 Tu cuenta aún no está verificada. Ingresá el código o reenvialo.");
+        return;
+      }
+      mostrarToast("⚠️ " + (detalle || "Credenciales incorrectas."));
+      if (btn) btn.disabled = false;
+      return;
+    }
+
+    usuarioVecino = {
+      email: data.email,
+      username: data.username,
+      token: data.token,
+      fecha: Date.now()
+    };
     localStorage.setItem("sendaverde_usuario", JSON.stringify(usuarioVecino));
     actualizarUIUsuario();
     cerrarModalLogin();
-    mostrarToast(
-      modoAuthModal === "register"
-        ? `🎉 Cuenta creada. ¡Bienvenido/a, ${data.email}!`
-        : `✅ Sesión iniciada como ${data.email}`
-    );
+    mostrarToast(`✅ ¡Bienvenido/a, @${data.username}!`);
 
     if (typeof accionPendienteTrasLogin === "function") {
       const fn = accionPendienteTrasLogin;
@@ -614,8 +687,76 @@ window.enviarFormularioAuth = async function () {
   }
 };
 
+window.verificarCodigoOTP = async function () {
+  const codigo = (document.getElementById("input-auth-otp")?.value || "").trim();
+  if (!/^\d{6}$/.test(codigo)) {
+    mostrarToast("⚠️ Ingresá los 6 dígitos del código recibido por correo.");
+    return;
+  }
+
+  const btn = document.getElementById("btn-submit-otp");
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await fetch(`${API_BASE}/api/auth/verify-otp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: emailPendienteOTP, codigo })
+    });
+    const data = await res.json();
+
+    if (!res.ok) {
+      mostrarToast("⚠️ " + (data.detail || "Código inválido."));
+      if (btn) btn.disabled = false;
+      return;
+    }
+
+    usuarioVecino = {
+      email: data.email,
+      username: data.username,
+      token: data.token,
+      fecha: Date.now()
+    };
+    localStorage.setItem("sendaverde_usuario", JSON.stringify(usuarioVecino));
+    modoAuthModal = "login";
+    actualizarUIUsuario();
+    cerrarModalLogin();
+    mostrarToast(`🎉 ¡Cuenta verificada! Bienvenido/a, @${data.username}`);
+
+    if (typeof accionPendienteTrasLogin === "function") {
+      const fn = accionPendienteTrasLogin;
+      accionPendienteTrasLogin = null;
+      fn();
+    }
+  } catch (_) {
+    mostrarToast("⚠️ Error al verificar el código.");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+};
+
+window.reenviarCodigoOTP = async function () {
+  if (!emailPendienteOTP) return;
+  try {
+    const res = await fetch(`${API_BASE}/api/auth/resend-otp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: emailPendienteOTP })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      mostrarToast("⚠️ " + (data.detail || "No se pudo reenviar el código."));
+      return;
+    }
+    mostrarToast("📧 Nuevo código enviado a " + emailPendienteOTP);
+  } catch (_) {
+    mostrarToast("⚠️ Error de red al reenviar el código.");
+  }
+};
+
 window.cerrarSesionVecino = function () {
   usuarioVecino = null;
+  modoAuthModal = "login";
   localStorage.removeItem("sendaverde_usuario");
   actualizarUIUsuario();
   cerrarModalLogin();
@@ -816,9 +957,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=20"),
-      fetch("refugios.json?v=20"),
-      fetch("comercios.json?v=20").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=21"),
+      fetch("refugios.json?v=21"),
+      fetch("comercios.json?v=21").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -2160,7 +2301,7 @@ function renderizarBarraPasoAPaso(pasos) {
 window.compartirWhatsApp = function (nombreDestino, porcentajeSombra, minutos, metros, ahorroTexto = "") {
   const extraAhorro = ahorroTexto ? ` (${ahorroTexto})` : "";
   const linkMapa = construirUrlCompartible();
-  const texto = `🌿 *SendaVerde América* (por Belfiori y Asociados): Recorrido desde *${origenObj.nombre}* hasta *${nombreDestino}* (${metros} m · ~${minutos} min · ${porcentajeSombra}% sombra${extraAhorro}).\n🗺️ Ver ruta en el mapa: ${linkMapa}`;
+  const texto = `🌿 *SendaVerde América* (por Herrgero): Recorrido desde *${origenObj.nombre}* hasta *${nombreDestino}* (${metros} m · ~${minutos} min · ${porcentajeSombra}% sombra${extraAhorro}).\n🗺️ Ver ruta en el mapa: ${linkMapa}`;
   window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank", "noopener,noreferrer");
 };
 
