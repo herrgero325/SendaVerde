@@ -137,7 +137,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 "accept": "application/json",
                 "api-key": BREVO_API_KEY,
                 "content-type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.6",
+                "User-Agent": "SendaVerdeAmerica/1.7",
             },
         )
 
@@ -158,7 +158,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 detail="Error de red al conectar con Brevo API. Intentá de nuevo en unos segundos.",
             ) from e
 
-    # Prioridad 2: Gmail SMTP (en entornos donde el puerto 465 esté abierto)
+    # Prioridad 2: Gmail SMTP
     if SMTP_USER and SMTP_APP_PASSWORD:
         msg = EmailMessage()
         msg["Subject"] = asunto
@@ -184,7 +184,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 detail="No se pudo enviar el correo vía Gmail SMTP. Intentá de nuevo en unos segundos.",
             ) from e
 
-    # Prioridad 3: Resend API (si se configura un dominio propio verificado)
+    # Prioridad 3: Resend API
     if RESEND_API_KEY:
         payload = json.dumps(
             {
@@ -202,7 +202,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
             headers={
                 "Authorization": f"Bearer {RESEND_API_KEY}",
                 "Content-Type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.6",
+                "User-Agent": "SendaVerdeAmerica/1.7",
             },
         )
 
@@ -395,6 +395,20 @@ def init_db() -> None:
             )
             """
         )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feedback_vecinos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                categoria TEXT NOT NULL,
+                mensaje TEXT NOT NULL,
+                usuario TEXT NOT NULL,
+                email TEXT NOT NULL,
+                fecha_hora_ar TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL
+            )
+            """
+        )
         conn.commit()
 
 
@@ -428,7 +442,7 @@ def registrar_log_reporte(
             tipo,
             objetivo_id,
             limpiar_texto(nombre_lugar, 100),
-            limpiar_texto(valor_texto, 120),
+            limpiar_texto(valor_texto, 200),
             usuario["username"],
             usuario["email"],
             fecha_ar,
@@ -439,7 +453,7 @@ def registrar_log_reporte(
 
 def limpiar_texto(valor: str, max_len: int = 80) -> str:
     sin_tags = re.sub(r"<[^>]*>", "", valor or "")
-    limpio = re.sub(r"[\x00-\x1f\x7f]", "", sin_tags).strip()
+    limpio = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", "", sin_tags).strip()
     return limpio[:max_len]
 
 
@@ -641,11 +655,24 @@ class ReporteSombraIn(BaseModel):
         return v
 
 
+class FeedbackVecinoIn(BaseModel):
+    categoria: Literal["sugerencia", "error", "comentario"]
+    mensaje: str = Field(..., min_length=5, max_length=500)
+
+    @field_validator("mensaje")
+    @classmethod
+    def validar_mensaje(cls, v: str) -> str:
+        limpio = limpiar_texto(v, 500)
+        if len(limpio) < 5:
+            raise ValueError("Escribí al menos 5 caracteres.")
+        return limpio
+
+
 limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.6.0",
+    version="1.7.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -692,6 +719,7 @@ def health_check(request: Request):
     with get_db() as conn:
         total_usuarios = conn.execute("SELECT COUNT(*) FROM usuarios WHERE verificado = 1").fetchone()[0]
         total_logs = conn.execute("SELECT COUNT(*) FROM logs_reportes").fetchone()[0]
+        total_feedback = conn.execute("SELECT COUNT(*) FROM feedback_vecinos").fetchone()[0]
 
     brevo_ok = bool(BREVO_API_KEY and BREVO_SENDER_EMAIL)
     smtp_ok = bool(SMTP_USER and SMTP_APP_PASSWORD)
@@ -709,6 +737,7 @@ def health_check(request: Request):
         "proveedor_correo": proveedor,
         "vecinos_verificados": total_usuarios,
         "reportes_auditados": total_logs,
+        "comentarios_vecinos": total_feedback,
     }
 
 
@@ -729,6 +758,12 @@ def ver_logs_auditoria(
                 "SELECT * FROM logs_reportes ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         ]
+        feedback = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM feedback_vecinos ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        ]
         zonas_anegables = [
             {
                 "arista_id": r["arista_id"],
@@ -743,6 +778,7 @@ def ver_logs_auditoria(
 
     return {
         "total_mostrados": len(logs),
+        "feedback_vecinos": feedback,
         "zonas_propensas_anegamiento": zonas_anegables,
         "historial_cronologico": logs,
     }
@@ -910,6 +946,49 @@ def perfil_vecino(request: Request, usuario: dict = Depends(exigir_vecino_autent
     return {"ok": True, "email": usuario["email"], "username": usuario["username"]}
 
 
+@app.post("/api/feedback")
+@limiter.limit("4/minute")
+def enviar_feedback_vecino(
+    request: Request,
+    payload: FeedbackVecinoIn,
+    usuario: dict = Depends(exigir_vecino_autenticado),
+):
+    ahora_ms = int(time.time() * 1000)
+    fecha_ar = datetime.fromtimestamp(ahora_ms / 1000.0, TZ_AR).strftime("%Y-%m-%d %H:%M:%S")
+    etiquetas = {
+        "sugerencia": "Sugerencia de mejora",
+        "error": "Reporte de error",
+        "comentario": "Comentario general",
+    }
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO feedback_vecinos (categoria, mensaje, usuario, email, fecha_hora_ar, timestamp_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.categoria,
+                payload.mensaje,
+                usuario["username"],
+                usuario["email"],
+                fecha_ar,
+                ahora_ms,
+            ),
+        )
+        registrar_log_reporte(
+            conn,
+            f"FEEDBACK_{payload.categoria.upper()}",
+            payload.categoria,
+            etiquetas[payload.categoria],
+            payload.mensaje,
+            usuario,
+            ahora_ms,
+        )
+
+    return {"ok": True}
+
+
 @app.get("/api/alerta-smn")
 @limiter.limit("30/minute")
 def proxy_alerta_smn(request: Request):
@@ -933,7 +1012,7 @@ def proxy_alerta_smn(request: Request):
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "SendaVerdeAmerica/1.6"},
+                headers={"User-Agent": "SendaVerdeAmerica/1.7"},
             )
             with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))

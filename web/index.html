@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>SendaVerde - America</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=40" />
+  <link rel="stylesheet" href="style.css?v=42" />
 </head>
 <body class="tema-dia">
   <div id="map"></div>
@@ -177,6 +177,29 @@
     <div id="zona-estado-usuario"></div>
   </div>
 
+  <!-- Modal de Sugerencias, Comentarios y Reporte de Errores -->
+  <div id="modal-feedback" class="floating-modal oculto">
+    <div class="modal-header">
+      <span class="modal-titulo">Comentarios y Reporte de Errores</span>
+      <button class="btn-close" onclick="cerrarModalFeedback()">Cerrar</button>
+    </div>
+    <p class="modal-desc">
+      Contanos si encontraste algun fallo en el mapa o si tenes una idea para mejorar SendaVerde America.
+    </p>
+    <div class="sub-criterio" style="margin-bottom:12px;">
+      <button type="button" class="sub-btn fb-cat-btn activo" data-cat="sugerencia">Sugerencia</button>
+      <button type="button" class="sub-btn fb-cat-btn" data-cat="error">Reportar error</button>
+      <button type="button" class="sub-btn fb-cat-btn" data-cat="comentario">Comentario</button>
+    </div>
+    <div class="modal-textarea-box">
+      <textarea id="input-feedback-texto" rows="4" maxlength="500" placeholder="Escribi tu comentario, sugerencia o el detalle del error..."></textarea>
+      <div id="contador-feedback" class="contador-feedback">0 / 500</div>
+    </div>
+    <button id="btn-enviar-feedback" class="btn-ir-aqui" onclick="enviarFeedbackVecino()">
+      Enviar mensaje
+    </button>
+  </div>
+
   <!-- Panel rapido de Emergencias -->
   <div id="panel-sos" class="floating-modal oculto">
     <div class="modal-header">
@@ -280,13 +303,14 @@
     <div id="burbuja-ruta" class="ruta-compacta oculto"></div>
 
     <footer class="hud-footer">
-      <span>Desarrollado por <strong>Herrgero</strong></span>
-      <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer">Invitame un cafecito</a>
+      <span>Por <strong>Herrgero</strong></span>
+      <button type="button" id="btn-abrir-feedback" class="btn-footer-feedback">Sugerencias / Errores</button>
+      <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer">Cafecito</a>
     </footer>
   </section>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=40"></script>
+  <script src="app.js?v=42"></script>
 </body>
 </html>

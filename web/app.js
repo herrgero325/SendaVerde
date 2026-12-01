@@ -15,6 +15,7 @@ let mostrarAnegamientos = true;
 let forzarVistaNocturna = null;
 let seleccionandoEnMapa = null; // "origen" | "destino" | "agua" | null
 let filtroRapidoActivo = null; // "agua" | "aire" | null
+let categoriaFeedbackActiva = "sugerencia"; // "sugerencia" | "error" | "comentario"
 
 let origenObj = null;
 let destinoObj = null;
@@ -967,6 +968,56 @@ window.cerrarModalLogin = function () {
   document.getElementById("modal-login-gmail").classList.add("oculto");
 };
 
+// --- FEEDBACK, SUGERENCIAS Y REPORTE DE ERRORES ---
+window.abrirModalFeedback = function () {
+  document.getElementById("modal-feedback").classList.remove("oculto");
+  const ta = document.getElementById("input-feedback-texto");
+  if (ta) ta.focus();
+};
+
+window.cerrarModalFeedback = function () {
+  document.getElementById("modal-feedback").classList.add("oculto");
+};
+
+window.enviarFeedbackVecino = function () {
+  const ta = document.getElementById("input-feedback-texto");
+  const mensaje = (ta?.value || "").trim();
+  if (mensaje.length < 5) {
+    mostrarToast("Escribi al menos 5 caracteres para enviar tu mensaje.");
+    return;
+  }
+
+  exigirVecinoVerificado(async () => {
+    const btn = document.getElementById("btn-enviar-feedback");
+    if (btn) btn.disabled = true;
+
+    try {
+      const res = await fetchAutenticado(`${API_BASE}/api/feedback`, {
+        method: "POST",
+        body: JSON.stringify({
+          categoria: categoriaFeedbackActiva,
+          mensaje
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        mostrarToast(data.detail || "No se pudo enviar el mensaje.");
+        return;
+      }
+
+      if (ta) ta.value = "";
+      const cont = document.getElementById("contador-feedback");
+      if (cont) cont.textContent = "0 / 500";
+      cerrarModalFeedback();
+      mostrarToast("Gracias por tu aporte. Lo recibimos correctamente.");
+    } catch (e) {
+      mostrarToast(e.message || "Error al enviar el comentario.");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+};
+
 // --- CLIMA Y ALERTA DE HIDRATACION ---
 async function obtenerClimaRealAmerica() {
   let vientoKmh = 0;
@@ -1166,9 +1217,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=41"),
-      fetch("refugios.json?v=41"),
-      fetch("comercios.json?v=41").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=42"),
+      fetch("refugios.json?v=42"),
+      fetch("comercios.json?v=42").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -2048,6 +2099,28 @@ function configurarEventos() {
     document.getElementById("sugerencias-destino"),
     false
   );
+
+  // Eventos de Feedback / Sugerencias / Reporte de errores
+  const btnFeedback = document.getElementById("btn-abrir-feedback");
+  if (btnFeedback) {
+    btnFeedback.addEventListener("click", abrirModalFeedback);
+  }
+
+  document.querySelectorAll(".fb-cat-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".fb-cat-btn").forEach((b) => b.classList.remove("activo"));
+      btn.classList.add("activo");
+      categoriaFeedbackActiva = btn.dataset.cat || "sugerencia";
+    });
+  });
+
+  const taFeedback = document.getElementById("input-feedback-texto");
+  const contFeedback = document.getElementById("contador-feedback");
+  if (taFeedback && contFeedback) {
+    taFeedback.addEventListener("input", () => {
+      contFeedback.textContent = `${taFeedback.value.length} / 500`;
+    });
+  }
 
   document.querySelectorAll(".quick-dest").forEach((btn) => {
     btn.addEventListener("click", async () => {
