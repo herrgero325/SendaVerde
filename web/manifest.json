@@ -1,0 +1,10 @@
+{
+  "name": "SendaVerde · América",
+  "short_name": "SendaVerde",
+  "description": "Caminos con sombra y refugios climáticos en América, Rivadavia",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#14532d",
+  "theme_color": "#14532d",
+  "icons": []
+}
