@@ -5,66 +5,56 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>SendaVerde · América</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=23" />
-  <style>
-    #map {
-      position: fixed !important;
-      inset: 0 !important;
-      z-index: 1 !important;
-    }
-    .top-bar,
-    .floating-chips,
-    .widget-clima,
-    .brujula-container,
-    .cinta-salud,
-    .banner-agua,
-    .barra-paso-a-paso,
-    .banner-seleccion-mapa {
-      z-index: 1100 !important;
-    }
-    .bottom-dock {
-      z-index: 1150 !important;
-    }
-    .popover-capas,
-    .panel-noticias-clima,
-    .bottom-drawer {
-      z-index: 1200 !important;
-    }
-    .floating-modal,
-    .toast-mensaje {
-      z-index: 1300 !important;
-    }
-  </style>
+  <link rel="stylesheet" href="style.css?v=30" />
 </head>
 <body>
   <div id="map"></div>
 
-  <!-- Cintillo superior compacto -->
-  <header class="top-bar">
-    <div class="brand-group">
-      <div class="brand">
-        <span class="logo-dot">🌿</span>
+  <!-- HUD SUPERIOR UNIFICADO -->
+  <header class="hud-top">
+    <div class="hud-left">
+      <div class="brand-pill">
+        <span class="pulse-dot"></span>
         <span class="brand-title">SendaVerde</span>
         <span class="brand-city">América</span>
       </div>
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <span class="brand-by">Desarrollado por Herrgero</span>
-        <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer" style="font-size:0.68rem;font-weight:700;color:#fde047;text-decoration:none;background:rgba(250,204,21,0.14);border:1px solid rgba(250,204,21,0.35);padding:1px 6px;border-radius:999px;">☕ Cafecito</a>
+
+      <!-- Telemetría Climática Integrada -->
+      <div id="widget-clima" class="telemetry-pill" title="Clima y alertas en América">
+        <svg id="svg-termometro" width="12" height="24" viewBox="0 0 24 54">
+          <rect x="8" y="4" width="8" height="34" rx="4" fill="rgba(255,255,255,0.16)" stroke="#cbd5e1" stroke-width="2"/>
+          <circle cx="12" cy="42" r="8" fill="rgba(255,255,255,0.16)" stroke="#cbd5e1" stroke-width="2"/>
+          <rect id="termo-barra" x="10" y="18" width="4" height="22" rx="2" fill="#38bdf8"/>
+          <circle id="termo-bulbo" cx="12" cy="42" r="5.5" fill="#38bdf8"/>
+        </svg>
+        <span id="clima-temp-val" class="tele-temp">--°C</span>
+        <span id="clima-st-val" class="tele-st">ST --°</span>
+        <span id="clima-desc-val" class="tele-desc">Cargando</span>
+        <div id="clima-icono-svg" class="clima-icono-mini"></div>
+        <span id="clima-alerta-badge" class="clima-alerta-pill sin-alerta">Sin alerta</span>
+        <button id="btn-noticias-clima" class="btn-tele-news" title="Ver alertas y noticias del clima">📰 ▾</button>
       </div>
     </div>
 
-    <div class="top-actions">
-      <button id="btn-usuario-gmail" class="btn-gmail-pill" title="Iniciar sesión o registrarse para reportar">
+    <div class="hud-right">
+      <button id="btn-toggle-capas" class="hud-btn">
+        🗺️ Capas <span id="flecha-capas">▾</span>
+      </button>
+      <span id="info-solar" class="hud-chip-solar">☀️ --°</span>
+      <button id="btn-emergencia-sos" class="hud-btn hud-btn-sos" title="Teléfonos de emergencia">
+        🚨 SOS
+      </button>
+      <button id="btn-usuario-gmail" class="hud-btn hud-btn-user" title="Cuenta de vecino">
         👤 Ingresar
       </button>
       <div class="day-night-pill" title="Vista solar o nocturna">
-        <button id="modo-dia" class="dn-btn activo">☀️ Día</button>
-        <button id="modo-noche" class="dn-btn">🌙 Noche</button>
+        <button id="modo-dia" class="dn-btn activo">☀️</button>
+        <button id="modo-noche" class="dn-btn">🌙</button>
       </div>
     </div>
   </header>
 
-  <!-- Barra de navegación paso a paso (aparece al trazar una ruta) -->
+  <!-- Barra de navegación paso a paso -->
   <div id="barra-paso-a-paso" class="barra-paso-a-paso oculto">
     <div id="paso-icono" class="paso-icono">⬆️</div>
     <div class="paso-texto">
@@ -79,51 +69,27 @@
     <button id="btn-cancelar-seleccion" class="btn-cancelar-sel">Cancelar</button>
   </div>
 
-  <!-- Brújula y botones de rotación del mapa -->
+  <!-- Brújula orbital derecha -->
   <div class="brujula-container" title="Orientación del mapa">
-    <button id="btn-rotar-izq" class="btn-rotar-mini" title="Girar mapa a la izquierda">↺</button>
-    <button id="btn-brujula" class="btn-brujula" title="Volver el Norte arriba">
-      <svg id="brujula-dial" width="26" height="26" viewBox="0 0 36 36">
-        <circle cx="18" cy="18" r="16" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+    <button id="btn-rotar-izq" class="btn-rotar-mini" title="Girar izquierda">↺</button>
+    <button id="btn-brujula" class="btn-brujula" title="Norte arriba">
+      <svg id="brujula-dial" width="24" height="24" viewBox="0 0 36 36">
+        <circle cx="18" cy="18" r="16" fill="none" stroke="rgba(56,189,248,0.35)" stroke-width="1.5"/>
         <polygon points="18,4 22,18 18,15 14,18" fill="#ef4444"/>
-        <polygon points="18,32 22,18 18,21 14,18" fill="#cbd5e1"/>
+        <polygon points="18,32 22,18 18,21 14,18" fill="#94a3b8"/>
         <text x="18" y="11" text-anchor="middle" fill="#ffffff" font-size="6" font-weight="900">N</text>
       </svg>
     </button>
-    <button id="btn-rotar-der" class="btn-rotar-mini" title="Girar mapa a la derecha">↻</button>
+    <button id="btn-rotar-der" class="btn-rotar-mini" title="Girar derecha">↻</button>
   </div>
 
-  <!-- Widget de Temperatura, Clima y Alerta SMN -->
-  <div id="widget-clima" class="widget-clima" title="Temperatura, clima y alertas meteorológicas en América">
-    <div class="clima-top-row">
-      <div class="clima-termo">
-        <svg id="svg-termometro" width="20" height="44" viewBox="0 0 24 54">
-          <rect x="8" y="4" width="8" height="34" rx="4" fill="rgba(255,255,255,0.16)" stroke="#cbd5e1" stroke-width="1.5"/>
-          <circle cx="12" cy="42" r="8" fill="rgba(255,255,255,0.16)" stroke="#cbd5e1" stroke-width="1.5"/>
-          <rect id="termo-barra" x="10" y="18" width="4" height="22" rx="2" fill="#f97316"/>
-          <circle id="termo-bulbo" cx="12" cy="42" r="5.5" fill="#f97316"/>
-        </svg>
-      </div>
-      <div class="clima-datos">
-        <div class="clima-temp-fila">
-          <span id="clima-temp-val">--°C</span>
-          <span id="clima-st-val" class="clima-st">ST --°</span>
-        </div>
-        <div id="clima-desc-val" class="clima-desc">Cargando...</div>
-      </div>
-      <div id="clima-icono-svg" class="clima-icono-box"></div>
-    </div>
+  <!-- Cinta dinámica de hidratación / calor -->
+  <div id="cinta-salud" class="cinta-salud oculto"></div>
 
-    <div id="clima-alerta-badge" class="clima-alerta-pill sin-alerta">
-      Sin alerta registrada
-    </div>
+  <!-- Banner de verificación de calle anegada -->
+  <div id="banner-verificacion-agua" class="banner-agua oculto"></div>
 
-    <button id="btn-noticias-clima" class="btn-noticias-clima">
-      📰 Alertas y noticias del clima ▾
-    </button>
-  </div>
-
-  <!-- Panel desplegable de Noticias Climáticas de Argentina -->
+  <!-- Panel desplegable de Noticias Climáticas -->
   <div id="panel-noticias-clima" class="panel-noticias-clima oculto">
     <div class="modal-header">
       <span class="modal-titulo">🇦🇷 Alertas y Clima en Argentina</span>
@@ -137,25 +103,9 @@
     </div>
   </div>
 
-  <!-- Cinta dinámica de hidratación / calor (solo aparece si hace calor) -->
-  <div id="cinta-salud" class="cinta-salud oculto"></div>
-
-  <!-- Banner de verificación de calle anegada (cada 30 min) -->
-  <div id="banner-verificacion-agua" class="banner-agua oculto"></div>
-
-  <!-- Chips superiores -->
-  <div class="floating-chips">
-    <button id="btn-toggle-capas" class="chip chip-capas">
-      🗺️ Capas <span id="flecha-capas">▾</span>
-    </button>
-    <span id="info-solar" class="chip chip-solar">☀️ Cargando...</span>
-    <button id="btn-emergencia-sos" class="chip chip-sos" title="Teléfonos de emergencia de América">
-      🚨 Emergencias
-    </button>
-  </div>
-
-  <!-- Popover compacto de Capas -->
+  <!-- Popover de Capas -->
   <div id="popover-capas" class="popover-capas oculto">
+    <div class="popover-title">CAPAS AMBIENTALES</div>
     <label class="switch-row">
       <span>🌳 Arbolado y calor en calles</span>
       <input type="checkbox" id="toggle-mapa-actual" />
@@ -167,7 +117,7 @@
       <button id="capa-calor" class="sub-btn">🌡️ Calor</button>
     </div>
 
-    <label class="switch-row" style="margin-top:6px;">
+    <label class="switch-row" style="margin-top:8px;">
       <span>🌊 Zonas de anegamiento</span>
       <input type="checkbox" id="toggle-anegamientos" />
       <span class="switch-slider"></span>
@@ -178,10 +128,10 @@
     </button>
 
     <div class="leyenda-mini">
-      <span><i style="background:#065f46"></i>Sombra</span>
+      <span><i style="background:#10b981"></i>Sombra</span>
       <span><i style="background:#facc15"></i>Media</span>
       <span><i style="background:#ef4444"></i>Sol</span>
-      <span><i style="background:#0284c7"></i>Agua</span>
+      <span><i style="background:#38bdf8"></i>Agua</span>
     </div>
   </div>
 
@@ -192,7 +142,7 @@
       <button class="btn-close" onclick="cerrarModalAgua()">✕</button>
     </div>
     <p class="modal-desc">El aviso queda activo por 30 min para desviar rutas y registra el historial de la cuadra.</p>
-    <div class="input-box" style="margin-bottom:8px;">
+    <div class="input-box" style="margin-bottom:10px;">
       <input type="text" id="input-dir-agua" placeholder="Calle y altura (ej: Marcos Cachau 250)..." maxlength="80" />
       <button id="btn-mapa-agua" class="btn-micro-input" title="Tocar calle en el mapa">👆 Mapa</button>
     </div>
@@ -201,7 +151,7 @@
     </button>
   </div>
 
-  <!-- Modal de Registro e Inicio de Sesión con Verificación por Correo -->
+  <!-- Modal de Registro e Inicio de Sesión -->
   <div id="modal-login-gmail" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">👤 Cuenta de Vecino · América</span>
@@ -213,7 +163,7 @@
     <div id="zona-estado-usuario"></div>
   </div>
 
-  <!-- Panel rápido de Emergencias de América (Rivadavia) -->
+  <!-- Panel rápido de Emergencias -->
   <div id="panel-sos" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">🚨 Emergencias · América</span>
@@ -227,7 +177,7 @@
     </div>
   </div>
 
-  <!-- Drawer inferior al tocar un comercio o punto de refresco -->
+  <!-- Drawer inferior -->
   <div id="drawer-detalle" class="bottom-drawer oculto">
     <div class="drawer-handle"></div>
     <div class="drawer-header">
@@ -246,61 +196,61 @@
   <!-- Inspector al tocar una cuadra -->
   <div id="inspector-punto" class="floating-modal oculto"></div>
 
-  <!-- Toast de mensajes discretos -->
+  <!-- Toast de mensajes -->
   <div id="toast-mensaje" class="toast-mensaje oculto"></div>
 
-  <!-- Dock inferior A -> B -->
+  <!-- CONSOLA INFERIOR DE NAVEGACIÓN A -> B -->
   <section class="bottom-dock">
     <div id="banner-onboarding" class="onboarding-strip">
-      <span>👋 Tocá <strong>📍 GPS</strong> o cualquier calle del mapa para fijar tu salida (A) y destino (B).</span>
-      <button id="btn-onboard-gps" class="btn-onboard-gps">📍 Activar GPS</button>
+      <span>👋 Activá <strong>GPS</strong> o tocá cualquier calle para fijar salida y destino.</span>
+      <button id="btn-onboard-gps" class="btn-onboard-gps">📍 GPS</button>
     </div>
 
-    <div class="ab-stack">
+    <div class="route-card">
       <div class="ab-inputs">
         <div class="input-box origen-box">
           <span class="punto-dot punto-a">A</span>
-          <input type="text" id="input-origen" placeholder="Salida: tocá GPS, el mapa o escribí..." autocomplete="off" maxlength="80" />
-          <button id="btn-gps-origen" class="btn-micro-input" title="Seguir mi ubicación GPS en vivo">📍 GPS</button>
-          <button id="btn-mapa-origen" class="btn-micro-input" title="Elegir salida tocando el mapa">👆</button>
+          <input type="text" id="input-origen" placeholder="Origen: GPS, calle o toque en mapa..." autocomplete="off" maxlength="80" />
+          <button id="btn-gps-origen" class="btn-micro-input" title="Mi ubicación GPS">📍</button>
+          <button id="btn-mapa-origen" class="btn-micro-input" title="Marcar origen en mapa">👆</button>
           <div id="sugerencias-origen" class="autocomplete-list oculto"></div>
         </div>
 
+        <div class="route-divider"></div>
+
         <div class="input-box destino-box">
           <span class="punto-dot punto-b">B</span>
-          <input type="text" id="input-destino" placeholder="Destino: calle, plaza o comercio..." autocomplete="off" maxlength="80" />
-          <button id="btn-mapa-destino" class="btn-micro-input" title="Elegir destino tocando el mapa">👆</button>
-          <button id="btn-buscar-dir" class="btn-ir" title="Calcular ruta">Ir</button>
+          <input type="text" id="input-destino" placeholder="Destino: calle y altura, plaza o lugar..." autocomplete="off" maxlength="80" />
+          <button id="btn-mapa-destino" class="btn-micro-input" title="Marcar destino en mapa">👆</button>
+          <button id="btn-buscar-dir" class="btn-ir" title="Trazar ruta">Ir</button>
           <div id="sugerencias-destino" class="autocomplete-list oculto"></div>
         </div>
       </div>
 
-      <button id="btn-invertir-ab" class="btn-swap-ab" title="Invertir salida y destino">⇅</button>
+      <button id="btn-invertir-ab" class="btn-swap-ab" title="Invertir A y B">⇅</button>
     </div>
 
     <div class="action-row">
       <div class="mode-pills">
-        <button id="modo-sombra" class="mode-pill activo" data-modo="sombra">🌳 Más sombra</button>
-        <button id="modo-fresca" class="mode-pill" data-modo="fresca">❄️ Más fresca</button>
+        <button id="modo-sombra" class="mode-pill activo" data-modo="sombra">🌳 Sombra</button>
+        <button id="modo-fresca" class="mode-pill" data-modo="fresca">❄️ Fresca</button>
         <button id="modo-directa" class="mode-pill" data-modo="directa">⚡ Directa</button>
       </div>
-      <button id="btn-refrescarme" class="btn-refresco" title="Ir al lugar fresco abierto más cercano">
+      <button id="btn-refrescarme" class="btn-refresco" title="Refugio fresco más cercano">
         ❄️ Refrescarme
       </button>
     </div>
 
     <div id="burbuja-ruta" class="ruta-compacta oculto"></div>
 
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);font-size:0.7rem;color:#94a3b8;">
-      <span>Desarrollado por <strong style="color:#e2e8f0;">Herrgero</strong></span>
-      <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer" style="color:#fde047;font-weight:700;text-decoration:none;">
-        ☕ Invitame un cafecito
-      </a>
-    </div>
+    <footer class="hud-footer">
+      <span>Desarrollado por <strong>Herrgero</strong></span>
+      <a href="https://cafecito.app/herrgero" target="_blank" rel="noopener noreferrer">☕ Invitame un cafecito</a>
+    </footer>
   </section>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=23"></script>
+  <script src="app.js?v=30"></script>
 </body>
 </html>
