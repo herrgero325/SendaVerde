@@ -302,7 +302,6 @@ function iniciarMapa() {
     { maxNativeZoom: 17, maxZoom: 19, opacity: 0.85 }
   ).addTo(map);
 
-  // Capas principales encendidas por defecto para mostrar el valor de SendaVerde al iniciar
   capaRedCompletaGroup = L.layerGroup().addTo(map);
   capaAnegamientosGroup = L.layerGroup().addTo(map);
   capaComerciosGroup = L.layerGroup().addTo(map);
@@ -412,7 +411,6 @@ function indexarCallesPorEje() {
     const spanLon = Math.abs(maxLon - minLon);
     const esNorteSur = spanLat >= spanLon;
 
-    // En America, calles N-S crecen de Norte a Sur (lat descendente) y E-O de Oeste a Este (lon ascendente)
     const tramosOrdenados = tramos.map((t) => {
       const p0 = t.c[0];
       const pN = t.c[t.c.length - 1];
@@ -453,7 +451,6 @@ function indexarCallesPorEje() {
 
 function obtenerPuntoEnCallePorAltura(calleInfo, altura) {
   const largoTotal = calleInfo.largoTotal;
-  // Escala estandar argentina: 100 numeros equivalen a ~100-115 metros de cuadra
   let metrosObjetivo = altura * 1.08;
   if (metrosObjetivo > largoTotal) {
     const alturaMaxEstimada = Math.max(100, Math.round(largoTotal / 1.08));
@@ -557,34 +554,37 @@ function construirUrlCompartible() {
 }
 
 // --- ALERTAS SMN Y NOTICIAS CLIMATICAS ---
-async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
+async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaProxima = false) {
   let detectada = null;
 
   try {
     const resSMN = await fetch(`${API_BASE}/api/alerta-smn?_t=` + Date.now());
     if (resSMN.ok) {
       const alertas = await resSMN.json();
-      if (Array.isArray(alertas)) {
-        const relevante = alertas.find((al) => {
-          const zonasStr = JSON.stringify(al.zones || al.zona || "").toLowerCase();
-          return (
-            zonasStr.includes("rivadavia") ||
-            zonasStr.includes("noroeste de buenos aires") ||
-            zonasStr.includes("trenque lauquen") ||
-            zonasStr.includes("general villegas")
-          );
-        });
+      if (Array.isArray(alertas) && alertas.length > 0) {
+        const relevante =
+          alertas.find((al) => {
+            const zonasStr = JSON.stringify(al).toLowerCase();
+            return (
+              zonasStr.includes("rivadavia") ||
+              zonasStr.includes("america") ||
+              zonasStr.includes("noroeste de buenos aires") ||
+              zonasStr.includes("trenque lauquen") ||
+              zonasStr.includes("general villegas") ||
+              zonasStr.includes("pellegrini")
+            );
+          }) || alertas[0];
 
         if (relevante) {
-          const tituloRaw = (relevante.title || relevante.titulo || "fenomenos meteorologicos").toLowerCase();
-          const statusRaw = (relevante.status || relevante.nivel || "amarilla").toLowerCase();
+          const tituloRaw = JSON.stringify(relevante).toLowerCase();
+          const lvl = Number(relevante.level || 0);
 
           let nivel = "amarilla";
           let prefijo = "Alerta amarilla";
-          if (statusRaw.includes("roja")) {
+          if (tituloRaw.includes("roja") || lvl === 5) {
             nivel = "roja";
             prefijo = "Alerta roja";
-          } else if (statusRaw.includes("naranja")) {
+          } else if (tituloRaw.includes("naranja") || lvl === 4) {
             nivel = "naranja";
             prefijo = "Alerta naranja";
           }
@@ -606,11 +606,11 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
 
   if (!detectada) {
     const maxCalor = Math.max(tempAmbienteReal, termicaReal);
-    if (weatherCodeReal >= 95) {
+    if (weatherCodeReal >= 95 || probTormentaProxima) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por tormentas" };
     } else if (weatherCodeReal === 65 || weatherCodeReal === 82) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por lluvias" };
-    } else if (vientoKmh >= 55) {
+    } else if (vientoKmh >= 50) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por vientos" };
     } else if (maxCalor >= 35) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por calor" };
@@ -970,9 +970,12 @@ window.cerrarModalLogin = function () {
 // --- CLIMA Y ALERTA DE HIDRATACION ---
 async function obtenerClimaRealAmerica() {
   let vientoKmh = 0;
+  let probTormentaProxima = false;
   try {
     const url =
-      "https://api.open-meteo.com/v1/forecast?latitude=-35.4889&longitude=-62.9764&current=temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m&_t=" +
+      "https://api.open-meteo.com/v1/forecast?latitude=-35.4889&longitude=-62.9764" +
+      "&current=temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m,wind_gusts_10m" +
+      "&hourly=weather_code,precipitation_probability&forecast_hours=4&timezone=America%2FArgentina%2FBuenos_Aires&_t=" +
       Date.now();
     const res = await fetch(url);
     const data = await res.json();
@@ -981,11 +984,14 @@ async function obtenerClimaRealAmerica() {
       termicaReal = data.current.apparent_temperature;
       weatherCodeReal = data.current.weather_code ?? 0;
       esDiaMeteorologico = data.current.is_day ?? 1;
-      vientoKmh = data.current.wind_speed_10m ?? 0;
+      vientoKmh = Math.max(data.current.wind_speed_10m ?? 0, (data.current.wind_gusts_10m ?? 0) * 0.85);
+    }
+    if (data && data.hourly && Array.isArray(data.hourly.weather_code)) {
+      probTormentaProxima = data.hourly.weather_code.some((c) => c >= 95 || c === 82);
     }
   } catch (_) {}
 
-  await actualizarAlertaMeteorologicaAmerica(vientoKmh);
+  await actualizarAlertaMeteorologicaAmerica(vientoKmh, probTormentaProxima);
   renderizarWidgetClima();
   actualizarEstadoSolarYAlertas();
 }
@@ -1114,7 +1120,6 @@ function actualizarEstadoSolarYAlertas() {
   document.getElementById("modo-dia").classList.toggle("activo", !modoEfectivoNoche);
   document.getElementById("modo-noche").classList.toggle("activo", modoEfectivoNoche);
 
-  // Alternar tema de alto contraste de dia vs HUD nocturno
   document.body.classList.toggle("tema-noche", modoEfectivoNoche);
   document.body.classList.toggle("tema-dia", !modoEfectivoNoche);
 
@@ -1161,9 +1166,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=40"),
-      fetch("refugios.json?v=40"),
-      fetch("comercios.json?v=40").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=41"),
+      fetch("refugios.json?v=41"),
+      fetch("comercios.json?v=41").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -1614,7 +1619,6 @@ async function geocodificarDireccionAmerica(texto) {
   if (!limpio) return null;
   const norm = normalizarTexto(limpio);
 
-  // 1. Buscar calle + altura exacta primero (ej: Pellegrini 270, General Rodriguez 25)
   const matchAltura = limpio.match(/^(.+?)\s+(\d+)$/);
   if (matchAltura) {
     const calleBuscadaNorm = normalizarTexto(matchAltura[1]);
@@ -1641,14 +1645,12 @@ async function geocodificarDireccionAmerica(texto) {
     }
   }
 
-  // 2. Buscar lugar o calle exacta en catalogo local
   const enCatalogo =
     catalogoBuscable.find((item) => normalizarTexto(item.nombre) === norm) ||
     catalogoBuscable.find((item) => item.esLugar && normalizarTexto(item.nombre).includes(norm)) ||
     catalogoBuscable.find((item) => normalizarTexto(item.nombre).includes(norm));
   if (enCatalogo) return enCatalogo;
 
-  // 3. Fallback a Nominatim acotado a America
   try {
     const query = encodeURIComponent(`${limpio}, America, Partido de Rivadavia, Buenos Aires, Argentina`);
     const url = `https://nominatim.openstreetmap.org/search?format=json&q=${query}&viewbox=-63.02,-35.46,-62.93,-35.52&bounded=1&limit=1`;
@@ -2042,7 +2044,6 @@ function configurarEventos() {
     false
   );
 
-  // Botones rapidos de destinos frecuentes (Ninos / Familias / Adultos mayores)
   document.querySelectorAll(".quick-dest").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const destNombre = btn.dataset.destino;
@@ -2064,7 +2065,6 @@ function configurarEventos() {
     });
   });
 
-  // Filtros rapidos de refugios frescos (Agua potable / Lugar con aire)
   document.querySelectorAll(".quick-filtro").forEach((btn) => {
     btn.addEventListener("click", () => {
       const tipo = btn.dataset.filtro;
@@ -2086,7 +2086,6 @@ function configurarEventos() {
     });
   });
 
-  // Desplegar lista completa de pasos al tocar la barra superior
   const barraPasos = document.getElementById("barra-paso-a-paso");
   if (barraPasos) {
     barraPasos.style.cursor = "pointer";
@@ -2097,7 +2096,6 @@ function configurarEventos() {
     });
   }
 
-  // Brujula y rotacion de mapa
   document.getElementById("btn-brujula").addEventListener("click", () => {
     if (map && typeof map.setBearing === "function") {
       map.setBearing(0);
@@ -2621,7 +2619,6 @@ function calcularYRutar(ajustarZoom = true) {
 
   capaRutaGroup.clearLayers();
 
-  // Conectar punto exacto (altura en cuadra) con el nodo de inicio y fin de la ruta
   const puntosRuta = [[origenObj.lat, origenObj.lon]];
   for (const t of tramos) {
     puntosRuta.push(...t.c);
