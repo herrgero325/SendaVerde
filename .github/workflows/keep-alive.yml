@@ -1,0 +1,14 @@
+name: Keep-Alive Render API
+
+on:
+  schedule:
+    - cron: '*/14 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /api/health en Render
+        run: |
+          curl -fsS --max-time 25 https://sendaverde-api.onrender.com/api/health || echo "Despertando instancia..."

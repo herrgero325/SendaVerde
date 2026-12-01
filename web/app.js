@@ -332,7 +332,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
   let detectada = null;
 
   try {
-    const resSMN = await fetch("https://ws.smn.gob.ar/alerts/type/AL?_t=" + Date.now());
+    const resSMN = await fetch(`${API_BASE}/api/alerta-smn?_t=` + Date.now());
     if (resSMN.ok) {
       const alertas = await resSMN.json();
       if (Array.isArray(alertas)) {

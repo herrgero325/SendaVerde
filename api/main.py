@@ -3,13 +3,13 @@ import os
 import re
 import sqlite3
 import time
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -237,7 +237,7 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.2.0",
+    version="1.2.1",
     docs_url=None,
     redoc_url=None,
 )
@@ -286,6 +286,20 @@ def health_check(request: Request):
         "aristas_cargadas": len(ARISTAS_VALIDAS),
         "comercios_cargados": len(COMERCIOS_VALIDOS),
     }
+
+
+@app.get("/api/alerta-smn")
+@limiter.limit("30/minute")
+def proxy_alerta_smn(request: Request):
+    try:
+        req = urllib.request.Request(
+            "https://ws.smn.gob.ar/alerts/type/AL",
+            headers={"User-Agent": "SendaVerdeAmerica/1.2"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
 
 
 @app.get("/api/estado")
@@ -339,7 +353,6 @@ def reportar_agua(request: Request, payload: ReporteAguaIn):
     ahora_ms = int(time.time() * 1000)
     expira_ms = ahora_ms + DURACION_ANEGAMIENTO_MS
 
-    # Usar las coordenadas oficiales del grafo del servidor si están disponibles
     info_oficial = ARISTAS_VALIDAS.get(payload.arista_id)
     coords_seguras = info_oficial["c"] if info_oficial and info_oficial["c"] else (payload.coords_arista or [])
 
