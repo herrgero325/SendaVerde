@@ -33,6 +33,8 @@ SECRET_FILE = DB_PATH.parent / ".jwt_secret"
 GRAFO_PATH = ROOT_DIR / "web" / "grafo_america.json"
 COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
+BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "").strip()
 SMTP_USER = os.getenv("SMTP_USER", "").strip()
 SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
@@ -110,17 +112,59 @@ def construir_html_otp(username: str, codigo: str) -> str:
 
 def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -> None:
     html_body = construir_html_otp(username, codigo)
+    texto_plano = (
+        f"Hola {username}, tu código de verificación de SendaVerde América es: {codigo}. Vence en 15 minutos."
+    )
     asunto = f"{codigo} es tu código de verificación · SendaVerde América"
 
-    # Prioridad 1: Gmail SMTP gratuito (sin límite de destinatarios externos)
+    # Prioridad 1: Brevo API vía HTTPS (puerto 443, compatible con Render Free)
+    if BREVO_API_KEY and BREVO_SENDER_EMAIL:
+        payload = json.dumps(
+            {
+                "sender": {"name": "SendaVerde América", "email": BREVO_SENDER_EMAIL},
+                "to": [{"email": email_destino, "name": username}],
+                "subject": asunto,
+                "htmlContent": html_body,
+                "textContent": texto_plano,
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=payload,
+            method="POST",
+            headers={
+                "accept": "application/json",
+                "api-key": BREVO_API_KEY,
+                "content-type": "application/json",
+                "User-Agent": "SendaVerdeAmerica/1.6",
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status not in (200, 201, 202):
+                    raise HTTPException(status_code=502, detail="No se pudo entregar el correo vía Brevo.")
+            return
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            raise HTTPException(
+                status_code=502,
+                detail=f"Error de Brevo ({e.code}): {err_body[:160]}",
+            ) from e
+        except Exception as e:
+            raise HTTPException(
+                status_code=502,
+                detail="Error de red al conectar con Brevo API. Intentá de nuevo en unos segundos.",
+            ) from e
+
+    # Prioridad 2: Gmail SMTP (en entornos donde el puerto 465 esté abierto)
     if SMTP_USER and SMTP_APP_PASSWORD:
         msg = EmailMessage()
         msg["Subject"] = asunto
         msg["From"] = f"SendaVerde América <{SMTP_USER}>"
         msg["To"] = email_destino
-        msg.set_content(
-            f"Hola {username}, tu código de verificación de SendaVerde América es: {codigo}. Vence en 15 minutos."
-        )
+        msg.set_content(texto_plano)
         msg.add_alternative(html_body, subtype="html")
 
         try:
@@ -140,7 +184,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 detail="No se pudo enviar el correo vía Gmail SMTP. Intentá de nuevo en unos segundos.",
             ) from e
 
-    # Prioridad 2: Resend API (si se configura un dominio propio verificado)
+    # Prioridad 3: Resend API (si se configura un dominio propio verificado)
     if RESEND_API_KEY:
         payload = json.dumps(
             {
@@ -180,7 +224,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
 
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="El servidor aún no tiene configurado SMTP_USER / SMTP_APP_PASSWORD.",
+        detail="El servidor aún no tiene configurado BREVO_API_KEY / BREVO_SENDER_EMAIL.",
     )
 
 
@@ -648,12 +692,21 @@ def health_check(request: Request):
     with get_db() as conn:
         total_usuarios = conn.execute("SELECT COUNT(*) FROM usuarios WHERE verificado = 1").fetchone()[0]
         total_logs = conn.execute("SELECT COUNT(*) FROM logs_reportes").fetchone()[0]
+
+    brevo_ok = bool(BREVO_API_KEY and BREVO_SENDER_EMAIL)
+    smtp_ok = bool(SMTP_USER and SMTP_APP_PASSWORD)
+    proveedor = (
+        "brevo_https"
+        if brevo_ok
+        else ("gmail_smtp" if smtp_ok else ("resend" if RESEND_API_KEY else "ninguno"))
+    )
+
     return {
         "status": "ok",
         "aristas_cargadas": len(ARISTAS_VALIDAS),
         "comercios_cargados": len(COMERCIOS_VALIDOS),
-        "correo_configurado": bool((SMTP_USER and SMTP_APP_PASSWORD) or RESEND_API_KEY),
-        "proveedor_correo": "gmail_smtp" if (SMTP_USER and SMTP_APP_PASSWORD) else ("resend" if RESEND_API_KEY else "ninguno"),
+        "correo_configurado": bool(brevo_ok or smtp_ok or RESEND_API_KEY),
+        "proveedor_correo": proveedor,
         "vecinos_verificados": total_usuarios,
         "reportes_auditados": total_logs,
     }
