@@ -6,13 +6,15 @@ let refugios = [];
 let comercios = [];
 let catalogoBuscable = [];
 let adyacencia = {};
+let callesIndexadas = new Map();
 
 let modoRuta = "sombra";
 let modoVisualCalles = "sombra";
-let mostrarRedCompleta = false;
-let mostrarAnegamientos = false;
+let mostrarRedCompleta = true;
+let mostrarAnegamientos = true;
 let forzarVistaNocturna = null;
 let seleccionandoEnMapa = null; // "origen" | "destino" | "agua" | null
+let filtroRapidoActivo = null; // "agua" | "aire" | null
 
 let origenObj = null;
 let destinoObj = null;
@@ -24,7 +26,7 @@ let marcadorInspeccion = null;
 let gpsWatchId = null;
 let ultimaPosGpsRecalculo = null;
 
-// Pasos de navegación activa
+// Pasos de navegacion activa
 let pasosRutaActivos = [];
 let listaPasosExpandida = false;
 
@@ -35,7 +37,7 @@ let esDiaMeteorologico = 1;
 let alertaSMNActiva = { nivel: "ninguna", texto: "Sin alerta registrada" };
 let estadoSolar = { elevacion: 45, azimut: 0, esDeNocheReal: false, modoEfectivoNoche: false, texto: "" };
 
-// Sesión autenticada con token Bearer real y username
+// Sesion autenticada con token Bearer real y username
 let usuarioVecino = JSON.parse(localStorage.getItem("sendaverde_usuario") || "null");
 if (usuarioVecino && !usuarioVecino.token) {
   usuarioVecino = null;
@@ -61,7 +63,7 @@ const API_BASE =
 
 let toastTimer = null;
 
-// --- UTILIDADES DE SEGURIDAD Y ESTRUCTURAS DE DATOS ---
+// --- UTILIDADES DE SEGURIDAD, TEXTO Y ESTRUCTURAS ---
 function escapeHTML(str) {
   if (str === null || str === undefined) return "";
   return String(str)
@@ -70,6 +72,15 @@ function escapeHTML(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function normalizarTexto(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function sanitizarUrlExterna(url) {
@@ -172,7 +183,7 @@ async function fetchAutenticado(url, options = {}) {
     localStorage.removeItem("sendaverde_usuario");
     actualizarUIUsuario();
     abrirModalLogin();
-    throw new Error("Sesión vencida o no iniciada.");
+    throw new Error("Sesion vencida o no iniciada.");
   }
   return res;
 }
@@ -194,12 +205,12 @@ function activarModoSeleccionMapa(modo) {
   }
 
   const etiquetas = {
-    origen: "🟢 Tocá en el mapa tu punto de salida (Origen)",
-    destino: "🏁 Tocá en el mapa hacia dónde querés ir (Destino)",
-    agua: "🌊 Tocá en el mapa la calle donde hay agua acumulada"
+    origen: "Toca en el mapa la altura exacta de salida (Origen A)",
+    destino: "Toca en el mapa la altura exacta de llegada (Destino B)",
+    agua: "Toca en el mapa la calle donde hay agua acumulada"
   };
 
-  textoEl.textContent = etiquetas[modo] || "👆 Tocá un punto en el mapa";
+  textoEl.textContent = etiquetas[modo] || "Toca un punto exacto en el mapa";
   banner.classList.remove("oculto");
   mapEl.classList.add("modo-seleccion");
 }
@@ -226,6 +237,11 @@ async function sincronizarDesdeServidor() {
 
 document.addEventListener("DOMContentLoaded", async () => {
   await limpiarCacheViejo();
+  if (localStorage.getItem("sendaverde_onboarding_done") === "1") {
+    const ob = document.getElementById("banner-onboarding");
+    if (ob) ob.classList.add("oculto");
+  }
+
   iniciarMapa();
   actualizarUIUsuario();
   actualizarEstadoSolarYAlertas();
@@ -278,7 +294,7 @@ function iniciarMapa() {
 
   capaSatelite = L.tileLayer(
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-    { attribution: "Imágenes &copy; Esri / Maxar", maxNativeZoom: 17, maxZoom: 19 }
+    { attribution: "Imagenes &copy; Esri / Maxar", maxNativeZoom: 17, maxZoom: 19 }
   ).addTo(map);
 
   capaEtiquetasSat = L.tileLayer(
@@ -286,14 +302,25 @@ function iniciarMapa() {
     { maxNativeZoom: 17, maxZoom: 19, opacity: 0.85 }
   ).addTo(map);
 
-  capaRedCompletaGroup = L.layerGroup();
-  capaAnegamientosGroup = L.layerGroup();
+  // Capas principales encendidas por defecto para mostrar el valor de SendaVerde al iniciar
+  capaRedCompletaGroup = L.layerGroup().addTo(map);
+  capaAnegamientosGroup = L.layerGroup().addTo(map);
   capaComerciosGroup = L.layerGroup().addTo(map);
   capaRefugiosGroup = L.layerGroup().addTo(map);
   capaRutaGroup = L.layerGroup().addTo(map);
 
-  map.on("zoomend", actualizarVisibilidadComercios);
+  actualizarClaseZoom();
+  map.on("zoomend", () => {
+    actualizarVisibilidadComercios();
+    actualizarClaseZoom();
+  });
   map.on("rotate", actualizarBrujulaVisual);
+}
+
+function actualizarClaseZoom() {
+  if (!map) return;
+  const cercano = map.getZoom() >= 15;
+  document.body.classList.toggle("zoom-cercano", cercano);
 }
 
 function actualizarBrujulaVisual() {
@@ -303,6 +330,179 @@ function actualizarBrujulaVisual() {
   if (dial) {
     dial.style.transform = `rotate(${-bearing}deg)`;
   }
+}
+
+// --- GEOMETRIA DE CALLES, PROYECCION EXACTA Y NUMERACION POR ALTURA ---
+function proyectarPuntoEnSegmento([py, px], [ay, ax], [by, bx]) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  if (dx === 0 && dy === 0) {
+    return {
+      punto: [ay, ax],
+      t: 0,
+      distancia: distanciaHaversine([py, px], [ay, ax])
+    };
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
+  const proy = [ay + t * dy, ax + t * dx];
+  return {
+    punto: proy,
+    t,
+    distancia: distanciaHaversine([py, px], proy)
+  };
+}
+
+function aristaMasCercana(coords) {
+  if (!grafo) return { arista: null, distancia: Infinity, puntoProyectado: coords, distanciaDesdeInicioTramo: 0 };
+  let mejor = null;
+  let minD = Infinity;
+  let mejorPunto = coords;
+  let distRecorridaMejor = 0;
+
+  for (const a of grafo.aristas) {
+    let acumulado = 0;
+    for (let i = 0; i < a.c.length - 1; i++) {
+      const segLen = distanciaHaversine(a.c[i], a.c[i + 1]);
+      const res = proyectarPuntoEnSegmento(coords, a.c[i], a.c[i + 1]);
+      if (res.distancia < minD) {
+        minD = res.distancia;
+        mejor = a;
+        mejorPunto = res.punto;
+        distRecorridaMejor = acumulado + res.t * segLen;
+      }
+      acumulado += segLen;
+    }
+  }
+
+  return {
+    arista: mejor,
+    distancia: minD,
+    puntoProyectado: mejorPunto,
+    distanciaDesdeInicioTramo: distRecorridaMejor
+  };
+}
+
+function indexarCallesPorEje() {
+  callesIndexadas.clear();
+  if (!grafo || !grafo.aristas) return;
+
+  const grupos = new Map();
+  for (const a of grafo.aristas) {
+    if (!a.n || a.n === "Sendero / Calle") continue;
+    const key = normalizarTexto(a.n);
+    if (!grupos.has(key)) {
+      grupos.set(key, { nombreOriginal: a.n, tramos: [] });
+    }
+    grupos.get(key).tramos.push(a);
+  }
+
+  grupos.forEach((grupo, key) => {
+    const tramos = grupo.tramos;
+    let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+    for (const t of tramos) {
+      for (const [lat, lon] of t.c) {
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lon < minLon) minLon = lon;
+        if (lon > maxLon) maxLon = lon;
+      }
+    }
+
+    const spanLat = Math.abs(maxLat - minLat);
+    const spanLon = Math.abs(maxLon - minLon);
+    const esNorteSur = spanLat >= spanLon;
+
+    // En America, calles N-S crecen de Norte a Sur (lat descendente) y E-O de Oeste a Este (lon ascendente)
+    const tramosOrdenados = tramos.map((t) => {
+      const p0 = t.c[0];
+      const pN = t.c[t.c.length - 1];
+      const debeInvertir = esNorteSur ? p0[0] < pN[0] : p0[1] > pN[1];
+      const coordsOrdenadas = debeInvertir ? [...t.c].reverse() : [...t.c];
+      let largo = 0;
+      for (let i = 0; i < coordsOrdenadas.length - 1; i++) {
+        largo += distanciaHaversine(coordsOrdenadas[i], coordsOrdenadas[i + 1]);
+      }
+      return {
+        arista: t,
+        coords: coordsOrdenadas,
+        largo: Math.max(1, largo),
+        inicioCoord: coordsOrdenadas[0]
+      };
+    });
+
+    tramosOrdenados.sort((a, b) =>
+      esNorteSur
+        ? b.inicioCoord[0] - a.inicioCoord[0]
+        : a.inicioCoord[1] - b.inicioCoord[1]
+    );
+
+    let acumulado = 0;
+    for (const item of tramosOrdenados) {
+      item.inicioMetros = acumulado;
+      item.finMetros = acumulado + item.largo;
+      acumulado += item.largo;
+    }
+
+    callesIndexadas.set(key, {
+      nombre: grupo.nombreOriginal,
+      tramos: tramosOrdenados,
+      largoTotal: Math.max(1, acumulado)
+    });
+  });
+}
+
+function obtenerPuntoEnCallePorAltura(calleInfo, altura) {
+  const largoTotal = calleInfo.largoTotal;
+  // Escala estandar argentina: 100 numeros equivalen a ~100-115 metros de cuadra
+  let metrosObjetivo = altura * 1.08;
+  if (metrosObjetivo > largoTotal) {
+    const alturaMaxEstimada = Math.max(100, Math.round(largoTotal / 1.08));
+    metrosObjetivo = Math.min(largoTotal, (altura / alturaMaxEstimada) * largoTotal);
+  }
+  metrosObjetivo = Math.max(0, Math.min(largoTotal, metrosObjetivo));
+
+  const tramo =
+    calleInfo.tramos.find((t) => metrosObjetivo >= t.inicioMetros && metrosObjetivo <= t.finMetros) ||
+    calleInfo.tramos[calleInfo.tramos.length - 1];
+
+  const offsetLocal = Math.max(0, metrosObjetivo - tramo.inicioMetros);
+  let recorrido = 0;
+  for (let i = 0; i < tramo.coords.length - 1; i++) {
+    const segLen = distanciaHaversine(tramo.coords[i], tramo.coords[i + 1]);
+    if (recorrido + segLen >= offsetLocal || i === tramo.coords.length - 2) {
+      const f = segLen > 0 ? Math.max(0, Math.min(1, (offsetLocal - recorrido) / segLen)) : 0;
+      const lat = tramo.coords[i][0] + f * (tramo.coords[i + 1][0] - tramo.coords[i][0]);
+      const lon = tramo.coords[i][1] + f * (tramo.coords[i + 1][1] - tramo.coords[i][1]);
+      return { lat, lon, arista: tramo.arista };
+    }
+    recorrido += segLen;
+  }
+
+  const ultimo = tramo.coords[tramo.coords.length - 1];
+  return { lat: ultimo[0], lon: ultimo[1], arista: tramo.arista };
+}
+
+function estimarAlturaEnPunto(arista, puntoProyectado) {
+  if (!arista || !arista.n) return null;
+  const info = callesIndexadas.get(normalizarTexto(arista.n));
+  if (!info) return null;
+
+  for (const t of info.tramos) {
+    if (t.arista.id === arista.id) {
+      let acc = t.inicioMetros;
+      for (let i = 0; i < t.coords.length - 1; i++) {
+        const res = proyectarPuntoEnSegmento(puntoProyectado, t.coords[i], t.coords[i + 1]);
+        const segLen = distanciaHaversine(t.coords[i], t.coords[i + 1]);
+        if (res.distancia < 35) {
+          const metrosAqui = acc + res.t * segLen;
+          const alturaEst = Math.max(1, Math.round(metrosAqui / 1.08));
+          return alturaEst;
+        }
+        acc += segLen;
+      }
+    }
+  }
+  return null;
 }
 
 // --- DEEP LINKING POR URL ---
@@ -332,19 +532,19 @@ function aplicarParametrosURL() {
   const cDestino = parseCoord(dParam);
 
   if (cOrigen) {
-    const { arista, distancia } = aristaMasCercana(cOrigen);
+    const { arista, distancia, puntoProyectado } = aristaMasCercana(cOrigen);
     const nomO = arista && distancia < 70 ? arista.n : "Salida compartida";
-    establecerOrigen(nomO, cOrigen[0], cOrigen[1]);
+    establecerOrigen(nomO, puntoProyectado[0], puntoProyectado[1], arista);
   }
   if (cDestino) {
-    const { arista, distancia } = aristaMasCercana(cDestino);
+    const { arista, distancia, puntoProyectado } = aristaMasCercana(cDestino);
     const nomD = arista && distancia < 70 ? arista.n : "Destino compartido";
-    establecerDestino(nomD, cDestino[0], cDestino[1]);
+    establecerDestino(nomD, puntoProyectado[0], puntoProyectado[1], arista);
   }
 
   if (origenObj && destinoObj) {
     calcularYRutar(true);
-    mostrarToast("🔗 Ruta compartida cargada en el mapa.");
+    mostrarToast("Ruta compartida cargada en el mapa.");
   }
 }
 
@@ -356,7 +556,7 @@ function construirUrlCompartible() {
   return `${base}?o=${oStr}&d=${dStr}&m=${encodeURIComponent(modoRuta)}`;
 }
 
-// --- ALERTAS SMN Y NOTICIAS CLIMÁTICAS DE ARGENTINA ---
+// --- ALERTAS SMN Y NOTICIAS CLIMATICAS ---
 async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
   let detectada = null;
 
@@ -376,7 +576,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
         });
 
         if (relevante) {
-          const tituloRaw = (relevante.title || relevante.titulo || "fenómenos meteorológicos").toLowerCase();
+          const tituloRaw = (relevante.title || relevante.titulo || "fenomenos meteorologicos").toLowerCase();
           const statusRaw = (relevante.status || relevante.nivel || "amarilla").toLowerCase();
 
           let nivel = "amarilla";
@@ -397,7 +597,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
 
           detectada = {
             nivel,
-            texto: `⚠️ ${prefijo} ${fenomeno}`
+            texto: `${prefijo} ${fenomeno}`
           };
         }
       }
@@ -407,13 +607,13 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0) {
   if (!detectada) {
     const maxCalor = Math.max(tempAmbienteReal, termicaReal);
     if (weatherCodeReal >= 95) {
-      detectada = { nivel: "amarilla", texto: "⚠️ Alerta amarilla por tormentas" };
+      detectada = { nivel: "amarilla", texto: "Alerta amarilla por tormentas" };
     } else if (weatherCodeReal === 65 || weatherCodeReal === 82) {
-      detectada = { nivel: "amarilla", texto: "⚠️ Alerta amarilla por lluvias" };
+      detectada = { nivel: "amarilla", texto: "Alerta amarilla por lluvias" };
     } else if (vientoKmh >= 55) {
-      detectada = { nivel: "amarilla", texto: "⚠️ Alerta amarilla por vientos" };
+      detectada = { nivel: "amarilla", texto: "Alerta amarilla por vientos" };
     } else if (maxCalor >= 35) {
-      detectada = { nivel: "amarilla", texto: "⚠️ Alerta amarilla por calor" };
+      detectada = { nivel: "amarilla", texto: "Alerta amarilla por calor" };
     } else {
       detectada = { nivel: "ninguna", texto: "Sin alerta registrada" };
     }
@@ -438,10 +638,10 @@ async function cargarNoticiasClimaticasArgentina() {
 
   if (alertaSMNActiva.nivel !== "ninguna") {
     alertaBox.classList.add("alerta-activa");
-    alertaBox.innerHTML = `<strong>América · Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)}. Tomá precauciones antes de salir.`;
+    alertaBox.innerHTML = `<strong>America - Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)}. Toma precauciones antes de salir.`;
   } else {
     alertaBox.classList.remove("alerta-activa");
-    alertaBox.innerHTML = "✅ <strong>América · Partido de Rivadavia:</strong> Sin alerta registrada en este momento.";
+    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin alerta meteorologica registrada en este momento.`;
   }
 
   try {
@@ -461,11 +661,11 @@ async function cargarNoticiasClimaticasArgentina() {
           });
           const linkSeguro = sanitizarUrlExterna(item.link);
           const tituloSeguro = escapeHTML(item.title);
-          const autorSeguro = escapeHTML(item.author || "Reporte climático");
+          const autorSeguro = escapeHTML(item.author || "Reporte climatico");
           return `
             <a class="noticia-item" href="${linkSeguro}" target="_blank" rel="noopener noreferrer">
               <div class="noticia-titulo">${tituloSeguro}</div>
-              <div class="noticia-meta">${autorSeguro} · ${escapeHTML(fecha)}</div>
+              <div class="noticia-meta">${autorSeguro} - ${escapeHTML(fecha)}</div>
             </a>
           `;
         })
@@ -476,25 +676,26 @@ async function cargarNoticiasClimaticasArgentina() {
 
   listaEl.innerHTML = `
     <a class="noticia-item" href="https://www.smn.gob.ar/alertas" target="_blank" rel="noopener noreferrer">
-      <div class="noticia-titulo">Sistema de Alerta Temprana (SAT) · Servicio Meteorológico Nacional</div>
-      <div class="noticia-meta">Consultá el mapa oficial de alertas para Buenos Aires y todo el país</div>
+      <div class="noticia-titulo">Sistema de Alerta Temprana (SAT) - Servicio Meteorologico Nacional</div>
+      <div class="noticia-meta">Consulta el mapa oficial de alertas para Buenos Aires y todo el pais</div>
     </a>
     <a class="noticia-item" href="https://www.smn.gob.ar/pronostico" target="_blank" rel="noopener noreferrer">
-      <div class="noticia-titulo">Pronóstico trimestral y monitoreo de temperaturas extremas en Argentina</div>
-      <div class="noticia-meta">SMN Argentina · Seguimiento de olas de calor y precipitaciones</div>
+      <div class="noticia-titulo">Pronostico y monitoreo de temperaturas extremas en Argentina</div>
+      <div class="noticia-meta">SMN Argentina - Seguimiento de olas de calor y precipitaciones</div>
     </a>
   `;
 }
 
-// --- AUTENTICACIÓN REAL CON USUARIO + EMAIL + CONTRASEÑA + OTP ---
+// --- AUTENTICACION REAL CON USUARIO + EMAIL + CONTRASENA + OTP ---
 function actualizarUIUsuario() {
   const btn = document.getElementById("btn-usuario-gmail");
+  const label = document.getElementById("label-usuario-btn");
   if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
     const nombreVisible = usuarioVecino.username || usuarioVecino.email.split("@")[0];
-    btn.textContent = `✅ @${nombreVisible}`;
+    if (label) label.textContent = `@${nombreVisible}`;
     btn.classList.add("verificado");
   } else {
-    btn.textContent = "👤 Ingresar";
+    if (label) label.textContent = "Ingresar";
     btn.classList.remove("verificado");
   }
 }
@@ -521,29 +722,29 @@ function abrirModalLogin() {
   if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
     const usr = usuarioVecino.username || usuarioVecino.email.split("@")[0];
     zona.innerHTML = `
-      <div style="background:rgba(16,185,129,0.16);border:1px solid #34d399;padding:10px;border-radius:12px;font-size:0.82rem;margin-bottom:8px;">
-        ✅ Sesión verificada como <strong>@${escapeHTML(usr)}</strong><br>
-        <span style="color:#94a3b8;font-size:0.74rem;">${escapeHTML(usuarioVecino.email)}</span>
+      <div style="background:rgba(16,185,129,0.14);border:1.5px solid #10b981;padding:12px;border-radius:12px;font-size:0.86rem;margin-bottom:10px;">
+        Sesion verificada como <strong>@${escapeHTML(usr)}</strong><br>
+        <span style="font-size:0.78rem;opacity:0.85;">${escapeHTML(usuarioVecino.email)}</span>
       </div>
-      <button class="btn-reporte" style="width:100%;" onclick="cerrarSesionVecino()">Cerrar sesión</button>
+      <button class="btn-reporte" style="width:100%;" onclick="cerrarSesionVecino()">Cerrar sesion</button>
     `;
     return;
   }
 
   if (modoAuthModal === "verify") {
     zona.innerHTML = `
-      <div style="background:rgba(56,189,248,0.14);border:1px solid #38bdf8;padding:10px;border-radius:12px;font-size:0.8rem;margin-bottom:10px;color:#e0f2fe;">
-        📧 Enviamos un código de 6 dígitos a <strong>${escapeHTML(emailPendienteOTP)}</strong>. Revisá tu bandeja de entrada o spam.
+      <div style="background:rgba(2,132,199,0.12);border:1.5px solid #0284c7;padding:12px;border-radius:12px;font-size:0.84rem;margin-bottom:10px;">
+        Enviamos un codigo de 6 digitos a <strong>${escapeHTML(emailPendienteOTP)}</strong>. Revisa tu bandeja de entrada o correo no deseado.
       </div>
-      <div class="input-box" style="margin-bottom:8px;">
-        <input type="text" id="input-auth-otp" placeholder="Código de 6 dígitos (ej: 482910)" inputmode="numeric" maxlength="6" style="letter-spacing:4px;font-weight:700;text-align:center;" />
+      <div class="input-box modal-input-box">
+        <input type="text" id="input-auth-otp" placeholder="Codigo de 6 digitos" inputmode="numeric" maxlength="6" style="letter-spacing:4px;font-weight:800;text-align:center;" />
       </div>
       <button id="btn-submit-otp" class="btn-ir-aqui" style="margin-top:4px;" onclick="verificarCodigoOTP()">
-        ✅ Confirmar código y activar cuenta
+        Confirmar codigo y activar cuenta
       </button>
-      <div style="display:flex;justify-content:space-between;margin-top:8px;">
-        <button type="button" class="btn-reporte" style="font-size:0.74rem;" onclick="reenviarCodigoOTP()">↻ Reenviar código</button>
-        <button type="button" class="btn-reporte" style="font-size:0.74rem;" onclick="cambiarModoAuth('register')">← Volver</button>
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-top:10px;">
+        <button type="button" class="btn-reporte" onclick="reenviarCodigoOTP()">Reenviar codigo</button>
+        <button type="button" class="btn-reporte" onclick="cambiarModoAuth('register')">Volver</button>
       </div>
     `;
     return;
@@ -551,34 +752,34 @@ function abrirModalLogin() {
 
   const esRegistro = modoAuthModal === "register";
   zona.innerHTML = `
-    <div class="sub-criterio" style="margin-bottom:10px;">
-      <button type="button" class="sub-btn ${!esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('login')">Iniciar sesión</button>
+    <div class="sub-criterio" style="margin-bottom:12px;">
+      <button type="button" class="sub-btn ${!esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('login')">Iniciar sesion</button>
       <button type="button" class="sub-btn ${esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('register')">Crear cuenta</button>
     </div>
     ${
       esRegistro
-        ? `<div class="input-box" style="margin-bottom:8px;">
+        ? `<div class="input-box modal-input-box">
              <input type="text" id="input-auth-username" placeholder="Nombre de usuario (ej: Herrgero)" autocomplete="username" maxlength="24" />
            </div>
-           <div class="input-box" style="margin-bottom:8px;">
+           <div class="input-box modal-input-box">
              <input type="email" id="input-auth-email" placeholder="tu.correo@gmail.com" autocomplete="email" maxlength="100" />
            </div>`
-        : `<div class="input-box" style="margin-bottom:8px;">
-             <input type="text" id="input-auth-ident" placeholder="Usuario o correo electrónico" autocomplete="username" maxlength="100" />
+        : `<div class="input-box modal-input-box">
+             <input type="text" id="input-auth-ident" placeholder="Usuario o correo electronico" autocomplete="username" maxlength="100" />
            </div>`
     }
-    <div class="input-box" style="margin-bottom:8px;">
-      <input type="password" id="input-auth-password" placeholder="Contraseña (mínimo 6 caracteres)" autocomplete="${esRegistro ? "new-password" : "current-password"}" maxlength="128" />
+    <div class="input-box modal-input-box">
+      <input type="password" id="input-auth-password" placeholder="Contrasena (minimo 6 caracteres)" autocomplete="${esRegistro ? "new-password" : "current-password"}" maxlength="128" />
     </div>
     ${
       esRegistro
-        ? `<div class="input-box" style="margin-bottom:8px;">
-             <input type="password" id="input-auth-password2" placeholder="Repetí tu contraseña" autocomplete="new-password" maxlength="128" />
+        ? `<div class="input-box modal-input-box">
+             <input type="password" id="input-auth-password2" placeholder="Repeti tu contrasena" autocomplete="new-password" maxlength="128" />
            </div>`
         : ""
     }
     <button id="btn-submit-auth" class="btn-ir-aqui" style="margin-top:4px;" onclick="enviarFormularioAuth()">
-      ${esRegistro ? "📧 Enviar código de verificación" : "🔐 Iniciar sesión"}
+      ${esRegistro ? "Enviar codigo de verificacion" : "Iniciar sesion"}
     </button>
   `;
 }
@@ -586,7 +787,7 @@ function abrirModalLogin() {
 window.enviarFormularioAuth = async function () {
   const password = document.getElementById("input-auth-password")?.value || "";
   if (password.length < 6) {
-    mostrarToast("⚠️ La contraseña debe tener al menos 6 caracteres.");
+    mostrarToast("La contrasena debe tener al menos 6 caracteres.");
     return;
   }
 
@@ -600,17 +801,17 @@ window.enviarFormularioAuth = async function () {
       const password2 = document.getElementById("input-auth-password2")?.value || "";
 
       if (!/^[a-zA-Z0-9_.-]{3,24}$/.test(username)) {
-        mostrarToast("⚠️ El usuario debe tener 3 a 24 caracteres (letras, números, punto o _).");
+        mostrarToast("El usuario debe tener 3 a 24 caracteres (letras, numeros, punto o guion bajo).");
         if (btn) btn.disabled = false;
         return;
       }
       if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(email)) {
-        mostrarToast("⚠️ Ingresá un correo electrónico válido.");
+        mostrarToast("Ingresa un correo electronico valido.");
         if (btn) btn.disabled = false;
         return;
       }
       if (password !== password2) {
-        mostrarToast("⚠️ Las contraseñas no coinciden.");
+        mostrarToast("Las contrasenas no coinciden.");
         if (btn) btn.disabled = false;
         return;
       }
@@ -623,7 +824,7 @@ window.enviarFormularioAuth = async function () {
       const data = await res.json();
 
       if (!res.ok) {
-        mostrarToast("⚠️ " + (data.detail || "No se pudo iniciar el registro."));
+        mostrarToast(data.detail || "No se pudo iniciar el registro.");
         if (btn) btn.disabled = false;
         return;
       }
@@ -631,14 +832,13 @@ window.enviarFormularioAuth = async function () {
       emailPendienteOTP = data.email;
       modoAuthModal = "verify";
       abrirModalLogin();
-      mostrarToast("📧 Código enviado. Revisá tu casilla de correo.");
+      mostrarToast("Codigo enviado. Revisa tu casilla de correo.");
       return;
     }
 
-    // Modo login
     const identificador = (document.getElementById("input-auth-ident")?.value || "").trim();
     if (!identificador) {
-      mostrarToast("⚠️ Ingresá tu usuario o correo.");
+      mostrarToast("Ingresa tu usuario o correo.");
       if (btn) btn.disabled = false;
       return;
     }
@@ -656,10 +856,10 @@ window.enviarFormularioAuth = async function () {
         emailPendienteOTP = detalle.split(":")[1];
         modoAuthModal = "verify";
         abrirModalLogin();
-        mostrarToast("📧 Tu cuenta aún no está verificada. Ingresá el código o reenvialo.");
+        mostrarToast("Tu cuenta aun no esta verificada. Ingresa el codigo o reenvialo.");
         return;
       }
-      mostrarToast("⚠️ " + (detalle || "Credenciales incorrectas."));
+      mostrarToast(detalle || "Credenciales incorrectas.");
       if (btn) btn.disabled = false;
       return;
     }
@@ -673,7 +873,7 @@ window.enviarFormularioAuth = async function () {
     localStorage.setItem("sendaverde_usuario", JSON.stringify(usuarioVecino));
     actualizarUIUsuario();
     cerrarModalLogin();
-    mostrarToast(`✅ ¡Bienvenido/a, @${data.username}!`);
+    mostrarToast(`Bienvenido/a, @${data.username}`);
 
     if (typeof accionPendienteTrasLogin === "function") {
       const fn = accionPendienteTrasLogin;
@@ -681,7 +881,7 @@ window.enviarFormularioAuth = async function () {
       fn();
     }
   } catch (_) {
-    mostrarToast("⚠️ Error de conexión con el servidor.");
+    mostrarToast("Error de conexion con el servidor.");
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -690,7 +890,7 @@ window.enviarFormularioAuth = async function () {
 window.verificarCodigoOTP = async function () {
   const codigo = (document.getElementById("input-auth-otp")?.value || "").trim();
   if (!/^\d{6}$/.test(codigo)) {
-    mostrarToast("⚠️ Ingresá los 6 dígitos del código recibido por correo.");
+    mostrarToast("Ingresa los 6 digitos del codigo recibido por correo.");
     return;
   }
 
@@ -706,7 +906,7 @@ window.verificarCodigoOTP = async function () {
     const data = await res.json();
 
     if (!res.ok) {
-      mostrarToast("⚠️ " + (data.detail || "Código inválido."));
+      mostrarToast(data.detail || "Codigo invalido.");
       if (btn) btn.disabled = false;
       return;
     }
@@ -721,7 +921,7 @@ window.verificarCodigoOTP = async function () {
     modoAuthModal = "login";
     actualizarUIUsuario();
     cerrarModalLogin();
-    mostrarToast(`🎉 ¡Cuenta verificada! Bienvenido/a, @${data.username}`);
+    mostrarToast(`Cuenta verificada. Bienvenido/a, @${data.username}`);
 
     if (typeof accionPendienteTrasLogin === "function") {
       const fn = accionPendienteTrasLogin;
@@ -729,7 +929,7 @@ window.verificarCodigoOTP = async function () {
       fn();
     }
   } catch (_) {
-    mostrarToast("⚠️ Error al verificar el código.");
+    mostrarToast("Error al verificar el codigo.");
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -745,12 +945,12 @@ window.reenviarCodigoOTP = async function () {
     });
     const data = await res.json();
     if (!res.ok) {
-      mostrarToast("⚠️ " + (data.detail || "No se pudo reenviar el código."));
+      mostrarToast(data.detail || "No se pudo reenviar el codigo.");
       return;
     }
-    mostrarToast("📧 Nuevo código enviado a " + emailPendienteOTP);
+    mostrarToast("Nuevo codigo enviado a " + emailPendienteOTP);
   } catch (_) {
-    mostrarToast("⚠️ Error de red al reenviar el código.");
+    mostrarToast("Error de red al reenviar el codigo.");
   }
 };
 
@@ -760,14 +960,14 @@ window.cerrarSesionVecino = function () {
   localStorage.removeItem("sendaverde_usuario");
   actualizarUIUsuario();
   cerrarModalLogin();
-  mostrarToast("Sesión cerrada.");
+  mostrarToast("Sesion cerrada.");
 };
 
 window.cerrarModalLogin = function () {
   document.getElementById("modal-login-gmail").classList.add("oculto");
 };
 
-// --- CLIMA Y ALERTA DE HIDRATACIÓN SEGÚN TEMPERATURA ---
+// --- CLIMA Y ALERTA DE HIDRATACION ---
 async function obtenerClimaRealAmerica() {
   let vientoKmh = 0;
   try {
@@ -792,14 +992,14 @@ async function obtenerClimaRealAmerica() {
 
 function renderizarWidgetClima() {
   document.getElementById("clima-temp-val").textContent = `${tempAmbienteReal.toFixed(1)}°C`;
-  document.getElementById("clima-st-val").textContent = `ST ${termicaReal.toFixed(0)}°C`;
+  document.getElementById("clima-st-val").textContent = `Sensacion ${termicaReal.toFixed(0)}°C`;
 
   let colorTermo = "#10b981";
-  if (tempAmbienteReal < 14) colorTermo = "#38bdf8";
-  else if (tempAmbienteReal < 22) colorTermo = "#22d3ee";
-  else if (tempAmbienteReal < 28) colorTermo = "#facc15";
-  else if (tempAmbienteReal < 33) colorTermo = "#f97316";
-  else colorTermo = "#ef4444";
+  if (tempAmbienteReal < 14) colorTermo = "#0284c7";
+  else if (tempAmbienteReal < 22) colorTermo = "#0891b2";
+  else if (tempAmbienteReal < 28) colorTermo = "#d97706";
+  else if (tempAmbienteReal < 33) colorTermo = "#ea580c";
+  else colorTermo = "#dc2626";
 
   const pct = Math.max(0.12, Math.min(1, (tempAmbienteReal - 5) / 37));
   const alturaBarra = Math.round(8 + pct * 28);
@@ -822,24 +1022,24 @@ function renderizarWidgetClima() {
   let desc = "Despejado";
 
   if (code >= 95) {
-    desc = "Tormenta eléctrica";
-    svg = `<svg width="42" height="42" viewBox="0 0 48 48"><path d="M14 31h20a8 8 0 0 0 1-15.9A11 11 0 0 0 13.5 13 9 9 0 0 0 14 31z" fill="#64748b"/><polygon points="24,29 19,38 24,38 21,46 31,35 26,35" fill="#facc15"/></svg>`;
+    desc = "Tormenta electrica";
+    svg = `<svg width="22" height="22" viewBox="0 0 48 48"><path d="M14 31h20a8 8 0 0 0 1-15.9A11 11 0 0 0 13.5 13 9 9 0 0 0 14 31z" fill="#64748b"/><polygon points="24,29 19,38 24,38 21,46 31,35 26,35" fill="#facc15"/></svg>`;
   } else if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
     desc = "Lluvia";
-    svg = `<svg width="42" height="42" viewBox="0 0 48 48"><path d="M14 29h20a8 8 0 0 0 1-15.9A11 11 0 0 0 13.5 11 9 9 0 0 0 14 29z" fill="#94a3b8"/><line x1="17" y1="33" x2="15" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><line x1="24" y1="33" x2="22" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><line x1="31" y1="33" x2="29" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/></svg>`;
+    svg = `<svg width="22" height="22" viewBox="0 0 48 48"><path d="M14 29h20a8 8 0 0 0 1-15.9A11 11 0 0 0 13.5 11 9 9 0 0 0 14 29z" fill="#94a3b8"/><line x1="17" y1="33" x2="15" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><line x1="24" y1="33" x2="22" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><line x1="31" y1="33" x2="29" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/></svg>`;
   } else if (code === 3 || code === 45 || code === 48) {
     desc = "Nublado";
-    svg = `<svg width="42" height="42" viewBox="0 0 48 48"><path d="M13 33h22a8.5 8.5 0 0 0 1-16.9A11.5 11.5 0 0 0 13 14a9.5 9.5 0 0 0 0 19z" fill="#cbd5e1"/></svg>`;
+    svg = `<svg width="22" height="22" viewBox="0 0 48 48"><path d="M13 33h22a8.5 8.5 0 0 0 1-16.9A11.5 11.5 0 0 0 13 14a9.5 9.5 0 0 0 0 19z" fill="#94a3b8"/></svg>`;
   } else if (code === 1 || code === 2) {
     desc = "Algo nublado";
-    svg = `<svg width="42" height="42" viewBox="0 0 48 48"><circle cx="18" cy="18" r="8" fill="#facc15"/><path d="M16 35h19a7 7 0 0 0 .8-13.9A9.5 9.5 0 0 0 16.5 19 8 8 0 0 0 16 35z" fill="#e2e8f0"/></svg>`;
+    svg = `<svg width="22" height="22" viewBox="0 0 48 48"><circle cx="18" cy="18" r="8" fill="#f59e0b"/><path d="M16 35h19a7 7 0 0 0 .8-13.9A9.5 9.5 0 0 0 16.5 19 8 8 0 0 0 16 35z" fill="#cbd5e1"/></svg>`;
   } else {
     if (esDiaMeteorologico === 0) {
       desc = "Despejado";
-      svg = `<svg width="42" height="42" viewBox="0 0 48 48"><path d="M29 10a13 13 0 1 0 10 21 11 11 0 1 1-10-21z" fill="#fde047"/></svg>`;
+      svg = `<svg width="22" height="22" viewBox="0 0 48 48"><path d="M29 10a13 13 0 1 0 10 21 11 11 0 1 1-10-21z" fill="#eab308"/></svg>`;
     } else {
       desc = "Soleado";
-      svg = `<svg width="42" height="42" viewBox="0 0 48 48"><circle cx="24" cy="24" r="10" fill="#facc15"/><g stroke="#fde047" stroke-width="3" stroke-linecap="round"><line x1="24" y1="5" x2="24" y2="9"/><line x1="24" y1="39" x2="24" y2="43"/><line x1="5" y1="24" x2="9" y2="24"/><line x1="39" y1="24" x2="43" y2="24"/><line x1="10.5" y1="10.5" x2="13.5" y2="13.5"/><line x1="34.5" y1="34.5" x2="37.5" y2="37.5"/><line x1="37.5" y1="10.5" x2="34.5" y2="13.5"/><line x1="13.5" y1="34.5" x2="10.5" y2="37.5"/></g></svg>`;
+      svg = `<svg width="22" height="22" viewBox="0 0 48 48"><circle cx="24" cy="24" r="10" fill="#f59e0b"/><g stroke="#f59e0b" stroke-width="3" stroke-linecap="round"><line x1="24" y1="5" x2="24" y2="9"/><line x1="24" y1="39" x2="24" y2="43"/><line x1="5" y1="24" x2="9" y2="24"/><line x1="39" y1="24" x2="43" y2="24"/><line x1="10.5" y1="10.5" x2="13.5" y2="13.5"/><line x1="34.5" y1="34.5" x2="37.5" y2="37.5"/><line x1="37.5" y1="10.5" x2="34.5" y2="13.5"/><line x1="13.5" y1="34.5" x2="10.5" y2="37.5"/></g></svg>`;
     }
   }
 
@@ -876,11 +1076,11 @@ function actualizarEstadoSolarYAlertas() {
   if (maxCalor >= 31 || (horaActual >= 12 && horaActual < 16 && maxCalor >= 28)) {
     cinta.classList.remove("oculto");
     cinta.classList.add("alerta-pico");
-    cinta.textContent = `⚠️ Calor intenso (${maxCalor.toFixed(0)}°C) · Evitá el sol de 12 a 16 hs, hidratate y usá protector.`;
+    cinta.textContent = `Calor intenso (${maxCalor.toFixed(0)}°C) - Evita el sol directo de 12 a 16 hs, hidrate y usa protector.`;
   } else if (maxCalor >= 27) {
     cinta.classList.remove("oculto");
     cinta.classList.remove("alerta-pico");
-    cinta.textContent = `💧 Temperatura alta (${maxCalor.toFixed(0)}°C) · Hidratate, usá protector y llevá botellita.`;
+    cinta.textContent = `Temperatura alta (${maxCalor.toFixed(0)}°C) - Lleva agua y busca veredas arboladas.`;
   } else {
     cinta.classList.add("oculto");
   }
@@ -890,16 +1090,16 @@ function actualizarEstadoSolarYAlertas() {
   let texto = "";
 
   if (modoEfectivoNoche) {
-    texto = "🌙 Noche · Sin radiación solar";
+    texto = "Noche - Sin radiacion solar";
   } else if (esDeNocheReal) {
     const ayerUltimaLuz = new Date(ahora.getTime() - 24 * 3600 * 1000);
     ayerUltimaLuz.setHours(19, 15, 0, 0);
     solarActivo = calcularGeometriaSolar(ayerUltimaLuz);
     const fechaStr = ayerUltimaLuz.toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit" });
-    texto = `🌇 Último sol (${fechaStr} 19:15 hs)`;
+    texto = `Ultimo sol (${fechaStr} 19:15 hs)`;
   } else {
     const horaStr = ahora.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" });
-    texto = `☀️ En vivo ${horaStr} · Sol ${Math.round(solarActivo.elevacion)}°`;
+    texto = `En vivo ${horaStr} - Sol ${Math.round(solarActivo.elevacion)}°`;
   }
 
   estadoSolar = {
@@ -913,6 +1113,10 @@ function actualizarEstadoSolarYAlertas() {
   document.getElementById("info-solar").textContent = texto;
   document.getElementById("modo-dia").classList.toggle("activo", !modoEfectivoNoche);
   document.getElementById("modo-noche").classList.toggle("activo", modoEfectivoNoche);
+
+  // Alternar tema de alto contraste de dia vs HUD nocturno
+  document.body.classList.toggle("tema-noche", modoEfectivoNoche);
+  document.body.classList.toggle("tema-dia", !modoEfectivoNoche);
 
   const contenedorSat = capaSatelite ? capaSatelite.getContainer() : null;
   if (contenedorSat) {
@@ -957,9 +1161,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=21"),
-      fetch("refugios.json?v=21"),
-      fetch("comercios.json?v=21").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=40"),
+      fetch("refugios.json?v=40"),
+      fetch("comercios.json?v=40").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -969,19 +1173,20 @@ async function cargarDatos() {
 
     await sincronizarDesdeServidor();
 
+    indexarCallesPorEje();
     construirGrafoYCapas();
     dibujarRefugiosAbiertos();
     dibujarComercios();
     dibujarCapaAnegamientos();
     construirCatalogoBuscable();
   } catch (err) {
-    mostrarToast("⚠️ Error cargando datos del mapa: " + err.message);
+    mostrarToast("Error cargando datos del mapa: " + err.message);
   }
 }
 
 function colorPorValor(val) {
-  if (estadoSolar.modoEfectivoNoche) return "#065f46";
-  if (val >= 0.58) return "#065f46";
+  if (estadoSolar.modoEfectivoNoche) return "#059669";
+  if (val >= 0.58) return "#059669";
   if (val >= 0.35) return "#facc15";
   return "#ef4444";
 }
@@ -1045,37 +1250,13 @@ function construirGrafoYCapas() {
   }
 }
 
-function distanciaPuntoASegmento([py, px], [ay, ax], [by, bx]) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  if (dx === 0 && dy === 0) return distanciaHaversine([py, px], [ay, ax]);
-  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
-  return distanciaHaversine([py, px], [ay + t * dy, ax + t * dx]);
-}
-
-function aristaMasCercana(coords) {
-  if (!grafo) return { arista: null, distancia: Infinity };
-  let mejor = null;
-  let minD = Infinity;
-  for (const a of grafo.aristas) {
-    for (let i = 0; i < a.c.length - 1; i++) {
-      const d = distanciaPuntoASegmento(coords, a.c[i], a.c[i + 1]);
-      if (d < minD) {
-        minD = d;
-        mejor = a;
-      }
-    }
-  }
-  return { arista: mejor, distancia: minD };
-}
-
 function registrarReporteAnegamiento(direccionTexto, coords) {
   if (!dentroDeAmerica(coords[0], coords[1])) {
-    mostrarToast("⚠️ El punto seleccionado está fuera de América.");
+    mostrarToast("El punto seleccionado esta fuera de America.");
     return;
   }
   exigirVecinoVerificado(async () => {
-    const { arista } = aristaMasCercana(coords);
+    const { arista, puntoProyectado } = aristaMasCercana(coords);
     if (!arista) return;
 
     const dirFinal = (direccionTexto || arista.n).slice(0, 80);
@@ -1085,19 +1266,19 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
         body: JSON.stringify({
           arista_id: arista.id,
           direccion: dirFinal,
-          lat: coords[0],
-          lon: coords[1],
+          lat: puntoProyectado[0],
+          lon: puntoProyectado[1],
           coords_arista: arista.c
         })
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        mostrarToast("⚠️ " + (err.detail || "No se pudo guardar el reporte."));
+        mostrarToast(err.detail || "No se pudo guardar el reporte.");
         return;
       }
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast("⚠️ " + e.message);
+      mostrarToast(e.message);
       return;
     }
 
@@ -1108,8 +1289,8 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
     dibujarCapaAnegamientos();
     construirGrafoYCapas();
     verificarExpiracionAnegamientos();
-    map.setView(coords, 16);
-    mostrarToast(`🌊 Anegamiento publicado en ${dirFinal} por 30 min.`);
+    map.setView(puntoProyectado, 16);
+    mostrarToast(`Anegamiento publicado en ${dirFinal} por 30 minutos.`);
   });
 }
 
@@ -1133,12 +1314,12 @@ function verificarExpiracionAnegamientos() {
   banner.classList.remove("oculto");
   banner.innerHTML = `
     <div class="banner-agua-top">
-      <span>🌊 ¿<strong>${escapeHTML(rep.direccion)}</strong> sigue inundada? (${minsRestantes}m · ${veces} reg.)</span>
-      <button class="btn-close" onclick="document.getElementById('banner-verificacion-agua').classList.add('oculto')">✕</button>
+      <span><strong>${escapeHTML(rep.direccion)}</strong> sigue anegada? (${minsRestantes} min - ${veces} reg.)</span>
+      <button class="btn-close" onclick="document.getElementById('banner-verificacion-agua').classList.add('oculto')">Cerrar</button>
     </div>
     <div class="banner-agua-btns">
-      <button class="btn-agua-ok" onclick="confirmarSigueInundada('${idSeguro}')">💧 Sí, sigue (+30m)</button>
-      <button class="btn-agua-no" onclick="marcarYaBajoAgua('${idSeguro}')">☀️ Ya bajó el agua</button>
+      <button class="btn-agua-ok" onclick="confirmarSigueInundada('${idSeguro}')">Si, sigue (+30 min)</button>
+      <button class="btn-agua-no" onclick="marcarYaBajoAgua('${idSeguro}')">Ya bajo el agua</button>
     </div>
   `;
 }
@@ -1156,7 +1337,7 @@ window.confirmarSigueInundada = function (aristaId) {
     }
     dibujarCapaAnegamientos();
     verificarExpiracionAnegamientos();
-    mostrarToast("💧 Alerta extendida 30 minutos más.");
+    mostrarToast("Alerta extendida 30 minutos mas.");
   });
 };
 
@@ -1174,7 +1355,7 @@ window.marcarYaBajoAgua = function (aristaId) {
     dibujarCapaAnegamientos();
     construirGrafoYCapas();
     verificarExpiracionAnegamientos();
-    mostrarToast("☀️ Calle despejada nuevamente.");
+    mostrarToast("Calle despejada nuevamente.");
   });
 };
 
@@ -1189,7 +1370,7 @@ function dibujarCapaAnegamientos() {
     if (vecesReportada > 0 || riesgoTopografico >= 0.65) {
       const intensidad = Math.min(0.88, 0.32 + vecesReportada * 0.14 + riesgoTopografico * 0.35);
       const grosor = Math.min(9, 4 + vecesReportada * 1.2 + (riesgoTopografico >= 0.65 ? 1.5 : 0));
-      const cotaTxt = a.elev_m ? ` · Cota DEM: ${a.elev_m} m` : "";
+      const cotaTxt = a.elev_m ? ` - Cota DEM: ${a.elev_m} m` : "";
       L.polyline(a.c, {
         color: "#0284c7",
         weight: grosor,
@@ -1199,9 +1380,9 @@ function dibujarCapaAnegamientos() {
       })
         .addTo(capaAnegamientosGroup)
         .bindPopup(
-          `🌊 <strong>${escapeHTML(a.n)}</strong><br>` +
-          `Riesgo topográfico bajo: <strong>${Math.round(riesgoTopografico * 100)}%</strong>${cotaTxt}<br>` +
-          `Reportes vecinales históricos: <strong>${vecesReportada}</strong>`
+          `<strong>${escapeHTML(a.n)}</strong><br>` +
+          `Riesgo topografico bajo: <strong>${Math.round(riesgoTopografico * 100)}%</strong>${cotaTxt}<br>` +
+          `Reportes vecinales historicos: <strong>${vecesReportada}</strong>`
         );
     }
   }
@@ -1220,15 +1401,15 @@ function dibujarCapaAnegamientos() {
       }).addTo(capaAnegamientosGroup);
 
       const iconAgua = L.divIcon({
-        className: "pin-refugio-wrap siempre-visible",
-        html: `<div class="pin-refugio-head" style="background:#0369a1;"><span>🌊</span></div><span class="pin-refugio-tag" style="border-color:#38bdf8;">Anegado (${mins}m · ${veces}x)</span>`,
+        className: "pin-refugio-wrap",
+        html: `<div class="pin-refugio-head" style="background:#0369a1;">AGUA</div><span class="pin-refugio-tag" style="opacity:1;visibility:visible;">Anegado (${mins}m - ${veces}x)</span>`,
         iconSize: [210, 30],
         iconAnchor: [14, 28]
       });
 
       L.marker([r.lat, r.lon], { icon: iconAgua, zIndexOffset: 950 })
         .addTo(capaAnegamientosGroup)
-        .bindPopup(`🌊 <strong>${escapeHTML(r.direccion)}</strong><br>Anegamiento activo (${mins} min restantes)<br>Historial: ${veces}x`);
+        .bindPopup(`<strong>${escapeHTML(r.direccion)}</strong><br>Anegamiento activo (${mins} min restantes)<br>Historial: ${veces}x`);
     });
 }
 
@@ -1239,12 +1420,19 @@ function estaAbiertoAhora(refugio) {
 
 function dibujarRefugiosAbiertos() {
   capaRefugiosGroup.clearLayers();
-  const abiertos = refugios.filter(estaAbiertoAhora);
+  let abiertos = refugios.filter(estaAbiertoAhora);
+
+  if (filtroRapidoActivo === "agua") {
+    abiertos = abiertos.filter((r) => Boolean(r.agua));
+  } else if (filtroRapidoActivo === "aire") {
+    abiertos = abiertos.filter((r) => Boolean(r.aire));
+  }
 
   abiertos.forEach((r) => {
+    const sigla = r.aire ? "AC" : (r.agua ? "H2O" : "REF");
     const icono = L.divIcon({
       className: "pin-refugio-wrap",
-      html: `<div class="pin-refugio-head"><span>❄️</span></div><span class="pin-refugio-tag">${escapeHTML(r.nombre)}</span>`,
+      html: `<div class="pin-refugio-head">${sigla}</div><span class="pin-refugio-tag">${escapeHTML(r.nombre)}</span>`,
       iconSize: [30, 30],
       iconAnchor: [14, 28]
     });
@@ -1264,21 +1452,24 @@ function dibujarRefugiosAbiertos() {
 function dibujarComercios() {
   capaComerciosGroup.clearLayers();
   const coloresTipo = {
-    salud: "#ef4444",
-    gastro: "#f97316",
-    club: "#10b981",
-    comercio: "#38bdf8"
+    salud: "#dc2626",
+    gastro: "#ea580c",
+    club: "#059669",
+    comercio: "#0284c7"
   };
 
   comercios.forEach((c) => {
     const estadoClima = reportesClimaComercios[c.id];
-    const colorPin = estadoClima === "si" ? "#38bdf8" : (coloresTipo[c.t] || "#38bdf8");
-    const sufijo = estadoClima === "si" ? " ❄️" : "";
+    if (filtroRapidoActivo === "aire" && estadoClima !== "si") return;
+    if (filtroRapidoActivo === "agua") return;
+
+    const colorPin = estadoClima === "si" ? "#0284c7" : (coloresTipo[c.t] || "#0284c7");
+    const sufijo = estadoClima === "si" ? " (Climatizado)" : "";
 
     const icon = L.divIcon({
       className: "poi-comercio",
       html: `<span class="poi-pin-mini" style="background:${colorPin}"></span><span class="poi-label">${escapeHTML(c.n)}${sufijo}</span>`,
-      iconSize: [175, 22],
+      iconSize: [185, 22],
       iconAnchor: [7, 14]
     });
     const marker = L.marker([c.lat, c.lon], {
@@ -1316,58 +1507,81 @@ function construirCatalogoBuscable() {
 
   refugios.filter(estaAbiertoAhora).forEach((r) => {
     catalogoBuscable.push({
-      label: `❄️ ${r.nombre} (${r.categoria})`,
+      label: `Refugio: ${r.nombre} (${r.categoria})`,
       nombre: r.nombre,
       lat: r.lat,
-      lon: r.lon
+      lon: r.lon,
+      esLugar: true
     });
   });
 
   comercios.forEach((c) => {
     catalogoBuscable.push({
-      label: `📍 ${c.n} (Comercio)`,
+      label: `Lugar: ${c.n}`,
       nombre: c.n,
       lat: c.lat,
-      lon: c.lon
+      lon: c.lon,
+      esLugar: true
     });
   });
 
-  const callesMap = new Map();
-  grafo.aristas.forEach((a) => {
-    if (a.n && a.n !== "Sendero / Calle" && !callesMap.has(a.n)) {
-      const mid = a.c[Math.floor(a.c.length / 2)];
-      callesMap.set(a.n, mid);
-    }
-  });
-
-  callesMap.forEach((coords, nombreCalle) => {
+  callesIndexadas.forEach((info) => {
+    const tramoMedio = info.tramos[Math.floor(info.tramos.length / 2)];
+    const mid = tramoMedio.coords[Math.floor(tramoMedio.coords.length / 2)];
     catalogoBuscable.push({
-      label: `🛣️ ${nombreCalle}, América`,
-      nombre: nombreCalle,
-      lat: coords[0],
-      lon: coords[1]
+      label: `Calle: ${info.nombre}, America`,
+      nombre: info.nombre,
+      lat: mid[0],
+      lon: mid[1],
+      arista: tramoMedio.arista,
+      esLugar: false
     });
   });
 }
 
 function configurarAutocompletado(inputEl, listEl, esOrigen) {
   inputEl.addEventListener("input", () => {
-    const q = inputEl.value.trim().toLowerCase();
-    if (q.length < 2) {
+    const raw = inputEl.value.trim();
+    const qNorm = normalizarTexto(raw);
+    if (qNorm.length < 2) {
       listEl.classList.add("oculto");
       return;
     }
-    const matches = catalogoBuscable
-      .filter((item) => item.label.toLowerCase().includes(q))
+
+    const matchAltura = raw.match(/^(.+?)\s+(\d+)$/);
+    const calleQueryNorm = matchAltura ? normalizarTexto(matchAltura[1]) : qNorm;
+    const alturaIngresada = matchAltura ? parseInt(matchAltura[2], 10) : null;
+
+    const sugerencias = [];
+
+    if (alturaIngresada !== null) {
+      callesIndexadas.forEach((info, keyNorm) => {
+        if (keyNorm.includes(calleQueryNorm)) {
+          const puntoExacto = obtenerPuntoEnCallePorAltura(info, alturaIngresada);
+          sugerencias.push({
+            label: `Direccion exacta: ${info.nombre} ${alturaIngresada}`,
+            nombre: `${info.nombre} ${alturaIngresada}`,
+            lat: puntoExacto.lat,
+            lon: puntoExacto.lon,
+            arista: puntoExacto.arista
+          });
+        }
+      });
+    }
+
+    const matchesCatalogo = catalogoBuscable
+      .filter((item) => normalizarTexto(item.label).includes(qNorm))
       .slice(0, 6);
 
-    if (matches.length === 0) {
+    sugerencias.push(...matchesCatalogo);
+
+    if (sugerencias.length === 0) {
       listEl.classList.add("oculto");
       return;
     }
 
     listEl.innerHTML = "";
-    matches.forEach((item) => {
+    sugerencias.slice(0, 6).forEach((item) => {
       const div = document.createElement("div");
       div.className = "autocomplete-item";
       div.textContent = item.label;
@@ -1375,16 +1589,17 @@ function configurarAutocompletado(inputEl, listEl, esOrigen) {
         listEl.classList.add("oculto");
         if (esOrigen) {
           detenerSeguimientoGPS();
-          establecerOrigen(item.nombre, item.lat, item.lon);
-          map.panTo([item.lat, item.lon]);
+          establecerOrigen(item.nombre, item.lat, item.lon, item.arista || null);
+          map.setView([item.lat, item.lon], 16);
           if (destinoObj) calcularYRutar(true);
         } else {
-          establecerDestino(item.nombre, item.lat, item.lon);
+          establecerDestino(item.nombre, item.lat, item.lon, item.arista || null);
           if (origenObj) {
             calcularYRutar(true);
           } else {
+            map.setView([item.lat, item.lon], 16);
             activarModoSeleccionMapa("origen");
-            mostrarToast("🏁 Destino fijado. Tocá en el mapa tu punto de salida.");
+            mostrarToast("Destino fijado. Toca en el mapa tu punto de salida.");
           }
         }
       });
@@ -1397,51 +1612,60 @@ function configurarAutocompletado(inputEl, listEl, esOrigen) {
 async function geocodificarDireccionAmerica(texto) {
   const limpio = texto.trim();
   if (!limpio) return null;
+  const norm = normalizarTexto(limpio);
 
+  // 1. Buscar calle + altura exacta primero (ej: Pellegrini 270, General Rodriguez 25)
+  const matchAltura = limpio.match(/^(.+?)\s+(\d+)$/);
+  if (matchAltura) {
+    const calleBuscadaNorm = normalizarTexto(matchAltura[1]);
+    const altura = parseInt(matchAltura[2], 10);
+
+    let calleEncontrada = callesIndexadas.get(calleBuscadaNorm);
+    if (!calleEncontrada) {
+      for (const [keyNorm, info] of callesIndexadas.entries()) {
+        if (keyNorm.includes(calleBuscadaNorm) || calleBuscadaNorm.includes(keyNorm)) {
+          calleEncontrada = info;
+          break;
+        }
+      }
+    }
+
+    if (calleEncontrada) {
+      const resAltura = obtenerPuntoEnCallePorAltura(calleEncontrada, altura);
+      return {
+        nombre: `${calleEncontrada.nombre} ${altura}`,
+        lat: resAltura.lat,
+        lon: resAltura.lon,
+        arista: resAltura.arista
+      };
+    }
+  }
+
+  // 2. Buscar lugar o calle exacta en catalogo local
   const enCatalogo =
-    catalogoBuscable.find((item) => item.label.toLowerCase() === limpio.toLowerCase()) ||
-    catalogoBuscable.find(
-      (item) => !item.label.startsWith("🛣️") && item.nombre.toLowerCase().includes(limpio.toLowerCase())
-    );
+    catalogoBuscable.find((item) => normalizarTexto(item.nombre) === norm) ||
+    catalogoBuscable.find((item) => item.esLugar && normalizarTexto(item.nombre).includes(norm)) ||
+    catalogoBuscable.find((item) => normalizarTexto(item.nombre).includes(norm));
   if (enCatalogo) return enCatalogo;
 
+  // 3. Fallback a Nominatim acotado a America
   try {
-    const query = encodeURIComponent(`${limpio}, América, Partido de Rivadavia, Buenos Aires, Argentina`);
+    const query = encodeURIComponent(`${limpio}, America, Partido de Rivadavia, Buenos Aires, Argentina`);
     const url = `https://nominatim.openstreetmap.org/search?format=json&q=${query}&viewbox=-63.02,-35.46,-62.93,-35.52&bounded=1&limit=1`;
     const res = await fetch(url, { headers: { "Accept-Language": "es" } });
     const data = await res.json();
     if (data && data.length > 0) {
+      const lat = parseFloat(data[0].lat);
+      const lon = parseFloat(data[0].lon);
+      const { arista, puntoProyectado } = aristaMasCercana([lat, lon]);
       return {
         nombre: limpio,
-        lat: parseFloat(data[0].lat),
-        lon: parseFloat(data[0].lon)
+        lat: puntoProyectado[0],
+        lon: puntoProyectado[1],
+        arista
       };
     }
   } catch (_) {}
-
-  const matchAltura = limpio.match(/^(.+?)\s+(\d+)$/);
-  const nombreCalleBuscada = (matchAltura ? matchAltura[1] : limpio).toLowerCase();
-  const altura = matchAltura ? parseInt(matchAltura[2], 10) : null;
-
-  const tramosCalle = grafo.aristas.filter(
-    (a) => a.n && a.n.toLowerCase().includes(nombreCalleBuscada)
-  );
-
-  if (tramosCalle.length > 0) {
-    tramosCalle.sort((a, b) => a.c[0][0] - b.c[0][0] || a.c[0][1] - b.c[0][1]);
-    let idx = Math.floor(tramosCalle.length / 2);
-    if (altura !== null) {
-      const fraccion = Math.min(0.95, Math.max(0.05, altura / 1000));
-      idx = Math.min(tramosCalle.length - 1, Math.floor(fraccion * tramosCalle.length));
-    }
-    const tramoElegido = tramosCalle[idx];
-    const puntoMedio = tramoElegido.c[Math.floor(tramoElegido.c.length / 2)];
-    return {
-      nombre: limpio,
-      lat: puntoMedio[0],
-      lon: puntoMedio[1]
-    };
-  }
 
   return null;
 }
@@ -1452,7 +1676,7 @@ function abrirDrawerLugar(lugar) {
   const tags = document.getElementById("drawer-tags");
   const colabBox = document.getElementById("drawer-colab-clima");
 
-  badge.textContent = lugar.esRefugio ? "❄️ Punto de Refresco Abierto" : "📍 Comercio / Espacio local";
+  badge.textContent = lugar.esRefugio ? "Punto de Refresco Abierto" : "Comercio / Espacio local";
   badge.className = lugar.esRefugio ? "drawer-badge" : "drawer-badge comercio";
 
   document.getElementById("drawer-titulo").textContent = lugar.nombre;
@@ -1460,40 +1684,41 @@ function abrirDrawerLugar(lugar) {
 
   if (lugar.esRefugio) {
     tags.innerHTML = `
-      ${lugar.aire ? '<span class="tag-item">❄️ Ambiente climatizado</span>' : ""}
-      ${lugar.agua ? '<span class="tag-item">💧 Agua disponible</span>' : ""}
-      <span class="tag-item">🟢 Abierto ahora</span>
+      ${lugar.aire ? '<span class="tag-item">Ambiente climatizado</span>' : ""}
+      ${lugar.agua ? '<span class="tag-item">Agua potable disponible</span>' : ""}
+      <span class="tag-item">Abierto ahora</span>
     `;
     colabBox.innerHTML = "";
   } else {
     const estado = reportesClimaComercios[lugar.id];
     const idSeguro = escapeHTML(lugar.id);
     if (estado === "si") {
-      tags.innerHTML = `<span class="tag-item">❄️ Climatizado (vecino verificado)</span>`;
+      tags.innerHTML = `<span class="tag-item">Climatizado (vecino verificado)</span>`;
     } else if (estado === "no") {
-      tags.innerHTML = `<span class="tag-item" style="background:rgba(250,204,21,0.16);color:#fef08a;border-color:rgba(250,204,21,0.35);">🌡️ Sin climatizar</span>`;
+      tags.innerHTML = `<span class="tag-item">Sin climatizar</span>`;
     } else {
-      tags.innerHTML = `<span class="tag-item" style="background:rgba(148,163,184,0.18);color:#cbd5e1;border-color:rgba(148,163,184,0.35);">❓ Climatización sin confirmar</span>`;
+      tags.innerHTML = `<span class="tag-item">Climatizacion sin confirmar</span>`;
     }
 
     colabBox.innerHTML = `
       <button class="btn-colab-clima ${estado === "si" ? "activo-si" : ""}" onclick="reportarClimaComercio('${idSeguro}', 'si')">
-        ❄️ Está climatizado
+        Esta climatizado
       </button>
       <button class="btn-colab-clima ${estado === "no" ? "activo-no" : ""}" onclick="reportarClimaComercio('${idSeguro}', 'no')">
-        🌡️ No está climatizado
+        No esta climatizado
       </button>
     `;
   }
 
   document.getElementById("drawer-btn-ir").onclick = () => {
-    establecerDestino(lugar.nombre, lugar.lat, lugar.lon);
+    const { arista } = aristaMasCercana([lugar.lat, lugar.lon]);
+    establecerDestino(lugar.nombre, lugar.lat, lugar.lon, arista);
     cerrarDrawerDetalle();
     if (!origenObj) {
       iniciarGPSVivo(true, () => {
         if (!origenObj) {
           activarModoSeleccionMapa("origen");
-          mostrarToast("📍 Tocá tu punto de salida en el mapa o activá el GPS.");
+          mostrarToast("Toca tu punto de salida en el mapa o activa el GPS.");
         }
       });
     } else {
@@ -1517,7 +1742,7 @@ window.reportarClimaComercio = function (idComercio, estado) {
       if (!res.ok) return;
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast("⚠️ " + e.message);
+      mostrarToast(e.message);
       return;
     }
 
@@ -1533,7 +1758,7 @@ window.reportarClimaComercio = function (idComercio, estado) {
         esRefugio: false
       });
     }
-    mostrarToast("✅ Dato de climatización actualizado.");
+    mostrarToast("Dato de climatizacion actualizado.");
   });
 };
 
@@ -1546,26 +1771,29 @@ window.cerrarModalAgua = function () {
   activarModoSeleccionMapa(null);
 };
 
-function abrirInspectorCuadra(arista, coords) {
+function abrirInspectorCuadra(arista, puntoExacto) {
   const sombraArb = calcularSombraArborea(arista);
   const pctSombra = Math.round(sombraArb * 100);
   const tempEst = estimarTemperaturaPunto(sombraArb, arista.k || 0.5).toFixed(1);
   const vecesInundada = historialAnegamientos[arista.id] || 0;
   const riesgoPct = Math.round((arista.riesgo_agua || 0) * 100);
-  const cotaInfo = arista.elev_m ? ` · Cota ${arista.elev_m}m` : "";
-  const nombreCalle = arista.n || "Calle de América";
+  const cotaInfo = arista.elev_m ? ` - Cota ${arista.elev_m}m` : "";
+
+  const alturaEst = estimarAlturaEnPunto(arista, puntoExacto);
+  const nombreBase = arista.n || "Calle de America";
+  const nombreConAltura = alturaEst ? `${nombreBase} ~${alturaEst}` : nombreBase;
   const idSeguro = escapeHTML(arista.id);
 
   const metaSombra = reportesSombraMeta[arista.id];
   const notaHoraReporte =
     metaSombra && metaSombra.hora
-      ? `<div style="font-size:0.71rem;color:#94a3b8;margin-bottom:6px;">🕒 Último reporte vecinal a las <strong>${escapeHTML(metaSombra.hora)} hs</strong> (sol ${Math.round(metaSombra.elevacion)}° · copa ajustada ${Math.round(metaSombra.valor * 100)}%)</div>`
+      ? `<div style="font-size:0.76rem;opacity:0.85;margin-bottom:8px;">Ultimo reporte vecinal a las <strong>${escapeHTML(metaSombra.hora)} hs</strong> (sol ${Math.round(metaSombra.elevacion)}° - copa ${Math.round(metaSombra.valor * 100)}%)</div>`
       : "";
 
   if (marcadorInspeccion) map.removeLayer(marcadorInspeccion);
-  marcadorInspeccion = L.circleMarker(coords, {
-    radius: 8,
-    fillColor: "#facc15",
+  marcadorInspeccion = L.circleMarker(puntoExacto, {
+    radius: 9,
+    fillColor: "#eab308",
     color: "#0f172a",
     weight: 2.5,
     fillOpacity: 1
@@ -1575,69 +1803,71 @@ function abrirInspectorCuadra(arista, coords) {
   panel.classList.remove("oculto");
   panel.innerHTML = `
     <div class="modal-header">
-      <span class="modal-titulo">📍 ${escapeHTML(nombreCalle)}${cotaInfo}</span>
-      <button class="btn-close" onclick="cerrarInspector()">✕</button>
+      <span class="modal-titulo">${escapeHTML(nombreConAltura)}${cotaInfo}</span>
+      <button class="btn-close" onclick="cerrarInspector()">Cerrar</button>
     </div>
     ${notaHoraReporte}
     <div class="burbuja-metricas">
       <div class="metrica-box">
-        <span class="metrica-valor">🌳 ${pctSombra}%</span>
+        <span class="metrica-valor">${pctSombra}%</span>
         <span class="metrica-label">Sombra ahora</span>
       </div>
       <div class="metrica-box">
-        <span class="metrica-valor">🌡️ ${tempEst}°C</span>
+        <span class="metrica-valor">${tempEst}°C</span>
         <span class="metrica-label">Temp. estimada</span>
       </div>
       <div class="metrica-box">
-        <span class="metrica-valor" style="color:#38bdf8;">🌊 ${riesgoPct}% (${vecesInundada}x)</span>
-        <span class="metrica-label">Bajo DEM / Rep.</span>
+        <span class="metrica-valor">${riesgoPct}% (${vecesInundada}x)</span>
+        <span class="metrica-label">Riesgo agua</span>
       </div>
     </div>
     <div class="acciones-ab-rapidas">
-      <button class="btn-ab-punto origen" id="btn-insp-origen">🟢 Salir desde acá</button>
-      <button class="btn-ab-punto destino" id="btn-insp-destino">🏁 Ir hasta acá</button>
+      <button class="btn-ab-punto origen" id="btn-insp-origen">Salir desde aca</button>
+      <button class="btn-ab-punto destino" id="btn-insp-destino">Ir hasta aca</button>
     </div>
     <div class="acciones-reporte">
       <button class="btn-reporte" onclick="reportarCuadra('${idSeguro}', 0.15)">
-        🪓 Menos sombra (poda)
+        Menos sombra (poda)
       </button>
       <button class="btn-reporte" onclick="reportarCuadra('${idSeguro}', 0.88)">
-        🌿 Más árboles
+        Mas arboles
       </button>
     </div>
-    <button class="btn-whatsapp" id="btn-insp-agua" style="background:#0284c7;color:#fff;margin-top:6px;">
-      🌊 Reportar calle anegada acá (30 min)
+    <button class="btn-whatsapp" id="btn-insp-agua" style="background:#0284c7;color:#ffffff;margin-top:8px;">
+      Reportar calle anegada aca (30 min)
     </button>
   `;
 
-  document.getElementById("btn-insp-origen").onclick = () => usarPuntoComoOrigen(nombreCalle, coords[0], coords[1]);
-  document.getElementById("btn-insp-destino").onclick = () => usarPuntoComoDestino(nombreCalle, coords[0], coords[1]);
+  document.getElementById("btn-insp-origen").onclick = () =>
+    usarPuntoComoOrigen(nombreConAltura, puntoExacto[0], puntoExacto[1], arista);
+  document.getElementById("btn-insp-destino").onclick = () =>
+    usarPuntoComoDestino(nombreConAltura, puntoExacto[0], puntoExacto[1], arista);
   document.getElementById("btn-insp-agua").onclick = () => {
-    registrarReporteAnegamiento(nombreCalle, coords);
+    registrarReporteAnegamiento(nombreConAltura, puntoExacto);
     cerrarInspector();
   };
 }
 
-window.usarPuntoComoOrigen = function (nombre, lat, lon) {
+window.usarPuntoComoOrigen = function (nombre, lat, lon, arista = null) {
   detenerSeguimientoGPS();
-  establecerOrigen(nombre, lat, lon);
+  establecerOrigen(nombre, lat, lon, arista);
   cerrarInspector();
   if (destinoObj) {
     calcularYRutar(true);
   } else {
     activarModoSeleccionMapa("destino");
-    mostrarToast("🟢 Origen fijado. Ahora tocá tu destino o escribilo abajo.");
+    mostrarToast("Salida fijada. Ahora toca tu destino o escribilo abajo.");
   }
 };
 
-window.usarPuntoComoDestino = function (nombre, lat, lon) {
-  establecerDestino(nombre, lat, lon);
+window.usarPuntoComoDestino = function (nombre, lat, lon, arista = null) {
+  establecerDestino(nombre, lat, lon, arista);
   cerrarInspector();
   if (!origenObj) {
     iniciarGPSVivo(true, () => {
       if (!origenObj) {
         activarModoSeleccionMapa("origen");
-        mostrarToast("🏁 Destino fijado. Tocá en el mapa tu punto de salida.");
+        mostrarToast("Destino fijado. Toca en el mapa tu punto de salida.");
       }
     });
   } else {
@@ -1669,47 +1899,69 @@ window.reportarCuadra = function (idArista, valorPercibido) {
       if (!res.ok) return;
       const data = await res.json();
       if (data && data.hora_reporte) {
-        infoAjuste = ` (registrado a las ${data.hora_reporte} hs · copa ajustada ${Math.round(data.copa_base * 100)}%)`;
+        infoAjuste = ` (registrado a las ${data.hora_reporte} hs - copa ajustada ${Math.round(data.copa_base * 100)}%)`;
       }
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast("⚠️ " + e.message);
+      mostrarToast(e.message);
       return;
     }
 
     construirGrafoYCapas();
     cerrarInspector();
     if (origenObj && destinoObj) calcularYRutar(false);
-    mostrarToast(`🌳 Aporte guardado${infoAjuste}.`);
+    mostrarToast(`Aporte guardado${infoAjuste}.`);
   });
 };
 
-function establecerOrigen(nombre, lat, lon) {
-  origenObj = { nombre, lat, lon };
+function marcarOnboardingCompletado() {
+  localStorage.setItem("sendaverde_onboarding_done", "1");
+  const ob = document.getElementById("banner-onboarding");
+  if (ob) ob.classList.add("oculto");
+}
+
+function establecerOrigen(nombre, lat, lon, arista = null) {
+  const snap = arista ? { arista, puntoProyectado: [lat, lon] } : aristaMasCercana([lat, lon]);
+  origenObj = {
+    nombre,
+    lat,
+    lon,
+    arista: snap.arista || null,
+    puntoCalle: snap.puntoProyectado || [lat, lon]
+  };
   document.getElementById("input-origen").value = nombre;
-  document.getElementById("banner-onboarding").classList.add("oculto");
+  marcarOnboardingCompletado();
 
   if (!marcadorOrigen) {
     marcadorOrigen = L.circleMarker([lat, lon], {
       radius: 9,
-      fillColor: "#34d399",
-      color: "#064e3b",
+      fillColor: "#059669",
+      color: "#ffffff",
       weight: 3,
       fillOpacity: 1
     }).addTo(map);
   } else {
     marcadorOrigen.setLatLng([lat, lon]);
   }
-  marcadorOrigen.bindPopup(`🟢 Punto A: ${escapeHTML(nombre)}`);
+  marcadorOrigen.bindPopup(`Salida (A): ${escapeHTML(nombre)}`);
 }
 
-function establecerDestino(nombre, lat, lon) {
-  destinoObj = { nombre, lat, lon };
+function establecerDestino(nombre, lat, lon, arista = null) {
+  const snap = arista ? { arista, puntoProyectado: [lat, lon] } : aristaMasCercana([lat, lon]);
+  destinoObj = {
+    nombre,
+    lat,
+    lon,
+    arista: snap.arista || null,
+    puntoCalle: snap.puntoProyectado || [lat, lon]
+  };
   document.getElementById("input-destino").value = nombre;
+  marcarOnboardingCompletado();
+
   if (!marcadorDestino) {
     marcadorDestino = L.circleMarker([lat, lon], {
       radius: 9,
-      fillColor: "#ef4444",
+      fillColor: "#dc2626",
       color: "#ffffff",
       weight: 3,
       fillOpacity: 1
@@ -1717,7 +1969,7 @@ function establecerDestino(nombre, lat, lon) {
   } else {
     marcadorDestino.setLatLng([lat, lon]);
   }
-  marcadorDestino.bindPopup(`🏁 Punto B: ${escapeHTML(nombre)}`);
+  marcadorDestino.bindPopup(`Destino (B): ${escapeHTML(nombre)}`);
 }
 
 // --- GPS EN VIVO ---
@@ -1736,9 +1988,9 @@ function iniciarGPSVivo(recalcular, callbackPrimerFijo) {
       const lon = pos.coords.longitude;
       document.getElementById("btn-gps-origen").classList.add("gps-activo");
 
-      establecerOrigen("Mi ubicación (GPS en vivo)", lat, lon);
+      establecerOrigen("Mi ubicacion (GPS)", lat, lon);
       if (marcadorOrigen) {
-        marcadorOrigen.setStyle({ fillColor: "#38bdf8", color: "#ffffff" });
+        marcadorOrigen.setStyle({ fillColor: "#0284c7", color: "#ffffff" });
       }
 
       if (primerFix) {
@@ -1774,7 +2026,7 @@ function detenerSeguimientoGPS() {
   const btn = document.getElementById("btn-gps-origen");
   if (btn) btn.classList.remove("gps-activo");
   if (marcadorOrigen) {
-    marcadorOrigen.setStyle({ fillColor: "#34d399", color: "#064e3b" });
+    marcadorOrigen.setStyle({ fillColor: "#059669", color: "#ffffff" });
   }
 }
 
@@ -1790,6 +2042,50 @@ function configurarEventos() {
     false
   );
 
+  // Botones rapidos de destinos frecuentes (Ninos / Familias / Adultos mayores)
+  document.querySelectorAll(".quick-dest").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const destNombre = btn.dataset.destino;
+      const encontrado = await geocodificarDireccionAmerica(destNombre);
+      if (encontrado) {
+        establecerDestino(encontrado.nombre, encontrado.lat, encontrado.lon, encontrado.arista || null);
+        if (origenObj) {
+          calcularYRutar(true);
+        } else {
+          map.setView([encontrado.lat, encontrado.lon], 16);
+          iniciarGPSVivo(true, () => {
+            if (!origenObj) {
+              activarModoSeleccionMapa("origen");
+              mostrarToast(`Destino ${encontrado.nombre} listo. Toca tu salida en el mapa.`);
+            }
+          });
+        }
+      }
+    });
+  });
+
+  // Filtros rapidos de refugios frescos (Agua potable / Lugar con aire)
+  document.querySelectorAll(".quick-filtro").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tipo = btn.dataset.filtro;
+      if (filtroRapidoActivo === tipo) {
+        filtroRapidoActivo = null;
+        btn.classList.remove("activo");
+      } else {
+        filtroRapidoActivo = tipo;
+        document.querySelectorAll(".quick-filtro").forEach((b) => b.classList.remove("activo"));
+        btn.classList.add("activo");
+      }
+      dibujarRefugiosAbiertos();
+      dibujarComercios();
+      mostrarToast(
+        filtroRapidoActivo
+          ? `Mostrando puntos con ${filtroRapidoActivo === "agua" ? "agua potable" : "ambiente climatizado"}.`
+          : "Mostrando todos los puntos del mapa."
+      );
+    });
+  });
+
   // Desplegar lista completa de pasos al tocar la barra superior
   const barraPasos = document.getElementById("barra-paso-a-paso");
   if (barraPasos) {
@@ -1801,12 +2097,12 @@ function configurarEventos() {
     });
   }
 
-  // Brújula y rotación de mapa
+  // Brujula y rotacion de mapa
   document.getElementById("btn-brujula").addEventListener("click", () => {
     if (map && typeof map.setBearing === "function") {
       map.setBearing(0);
       actualizarBrujulaVisual();
-      mostrarToast("🧭 Mapa orientado con el Norte arriba.");
+      mostrarToast("Mapa orientado con el Norte arriba.");
     }
   });
 
@@ -1824,7 +2120,6 @@ function configurarEventos() {
     }
   });
 
-  // Panel de Noticias Climáticas Argentina
   document.getElementById("btn-noticias-clima").addEventListener("click", (e) => {
     e.stopPropagation();
     const panel = document.getElementById("panel-noticias-clima");
@@ -1839,9 +2134,9 @@ function configurarEventos() {
     iniciarGPSVivo(true, () => {
       if (!origenObj) {
         activarModoSeleccionMapa("origen");
-        mostrarToast("📍 No pudimos acceder al GPS. Tocá tu calle de salida en el mapa.");
+        mostrarToast("No pudimos acceder al GPS. Toca tu calle de salida en el mapa.");
       } else {
-        mostrarToast("📍 GPS en vivo activado.");
+        mostrarToast("GPS activado.");
       }
     });
   });
@@ -1851,7 +2146,7 @@ function configurarEventos() {
     const pop = document.getElementById("popover-capas");
     const abierto = !pop.classList.contains("oculto");
     pop.classList.toggle("oculto");
-    document.getElementById("flecha-capas").textContent = abierto ? "▾" : "▴";
+    document.getElementById("flecha-capas").textContent = abierto ? "v" : "^";
   });
 
   document.getElementById("btn-usuario-gmail").addEventListener("click", () => {
@@ -1912,7 +2207,7 @@ function configurarEventos() {
       registrarReporteAnegamiento(encontrado.nombre, [encontrado.lat, encontrado.lon]);
       cerrarModalAgua();
     } else {
-      mostrarToast("⚠️ No encontramos esa calle. Tocá '👆 Mapa' para marcarla directo.");
+      mostrarToast("No encontramos esa calle. Toca 'Marcar mapa' para marcarla directo.");
     }
   });
 
@@ -1938,8 +2233,8 @@ function configurarEventos() {
     if (!origenObj || !destinoObj) return;
     detenerSeguimientoGPS();
     const temp = { ...origenObj };
-    establecerOrigen(destinoObj.nombre, destinoObj.lat, destinoObj.lon);
-    establecerDestino(temp.nombre, temp.lat, temp.lon);
+    establecerOrigen(destinoObj.nombre, destinoObj.lat, destinoObj.lon, destinoObj.arista || null);
+    establecerDestino(temp.nombre, temp.lat, temp.lon, temp.arista || null);
     calcularYRutar(true);
   });
 
@@ -1949,11 +2244,11 @@ function configurarEventos() {
     const encontrado = await geocodificarDireccionAmerica(val);
     if (encontrado) {
       detenerSeguimientoGPS();
-      establecerOrigen(encontrado.nombre, encontrado.lat, encontrado.lon);
-      map.panTo([encontrado.lat, encontrado.lon]);
+      establecerOrigen(encontrado.nombre, encontrado.lat, encontrado.lon, encontrado.arista || null);
+      map.setView([encontrado.lat, encontrado.lon], 16);
       if (destinoObj) calcularYRutar(true);
     } else {
-      mostrarToast("⚠️ No encontramos esa calle de origen en América.");
+      mostrarToast("No encontramos esa calle o altura de salida en America.");
     }
   }
 
@@ -1962,20 +2257,20 @@ function configurarEventos() {
     const val = document.getElementById("input-destino").value;
     const encontrado = await geocodificarDireccionAmerica(val);
     if (encontrado) {
-      establecerDestino(encontrado.nombre, encontrado.lat, encontrado.lon);
+      establecerDestino(encontrado.nombre, encontrado.lat, encontrado.lon, encontrado.arista || null);
       if (origenObj) {
         calcularYRutar(true);
       } else {
-        map.panTo([encontrado.lat, encontrado.lon]);
+        map.setView([encontrado.lat, encontrado.lon], 16);
         iniciarGPSVivo(true, () => {
           if (!origenObj) {
             activarModoSeleccionMapa("origen");
-            mostrarToast("🏁 Destino listo. Tocá tu punto de salida en el mapa.");
+            mostrarToast("Destino listo. Toca tu punto de salida en el mapa.");
           }
         });
       }
     } else {
-      mostrarToast("⚠️ No encontramos ese destino en América.");
+      mostrarToast("No encontramos ese destino o altura en America.");
     }
   }
 
@@ -1991,15 +2286,15 @@ function configurarEventos() {
   document.getElementById("btn-gps-origen").addEventListener("click", () => {
     if (gpsWatchId !== null) {
       detenerSeguimientoGPS();
-      mostrarToast("📍 Seguimiento GPS pausado.");
+      mostrarToast("Seguimiento GPS pausado.");
       return;
     }
     iniciarGPSVivo(true, () => {
       if (!origenObj) {
         activarModoSeleccionMapa("origen");
-        mostrarToast("📍 Sin señal GPS. Tocá tu punto de salida en el mapa.");
+        mostrarToast("Sin senal GPS. Toca tu punto de salida en el mapa.");
       } else {
-        mostrarToast("📍 GPS en vivo activado: el punto sigue tu caminata.");
+        mostrarToast("GPS en vivo activado.");
       }
     });
   });
@@ -2014,30 +2309,35 @@ function configurarEventos() {
 
   map.on("click", (e) => {
     document.getElementById("popover-capas").classList.add("oculto");
-    document.getElementById("flecha-capas").textContent = "▾";
+    document.getElementById("flecha-capas").textContent = "v";
     document.getElementById("sugerencias-origen").classList.add("oculto");
     document.getElementById("sugerencias-destino").classList.add("oculto");
     document.getElementById("panel-noticias-clima").classList.add("oculto");
     cerrarDrawerDetalle();
 
     const coords = [e.latlng.lat, e.latlng.lng];
-    const { arista, distancia } = aristaMasCercana(coords);
-    const nombreCalle = arista && distancia < 65 ? arista.n : "Punto en el mapa";
+    const { arista, distancia, puntoProyectado } = aristaMasCercana(coords);
+    const puntoExacto = arista && distancia < 75 ? puntoProyectado : coords;
+    const alturaEst = arista && distancia < 75 ? estimarAlturaEnPunto(arista, puntoExacto) : null;
+    const nombreCalle =
+      arista && distancia < 75
+        ? (alturaEst ? `${arista.n} ~${alturaEst}` : arista.n)
+        : "Punto en el mapa";
 
     if (seleccionandoEnMapa === "origen") {
       detenerSeguimientoGPS();
-      establecerOrigen(nombreCalle, coords[0], coords[1]);
+      establecerOrigen(nombreCalle, puntoExacto[0], puntoExacto[1], arista);
       activarModoSeleccionMapa(null);
       if (destinoObj) calcularYRutar(true);
     } else if (seleccionandoEnMapa === "destino") {
-      establecerDestino(nombreCalle, coords[0], coords[1]);
+      establecerDestino(nombreCalle, puntoExacto[0], puntoExacto[1], arista);
       activarModoSeleccionMapa(null);
       if (origenObj) calcularYRutar(true);
     } else if (seleccionandoEnMapa === "agua") {
-      registrarReporteAnegamiento(nombreCalle, coords);
+      registrarReporteAnegamiento(nombreCalle, puntoExacto);
       cerrarModalAgua();
     } else if (arista && distancia < 75) {
-      abrirInspectorCuadra(arista, coords);
+      abrirInspectorCuadra(arista, puntoExacto);
     }
   });
 
@@ -2058,7 +2358,7 @@ function configurarEventos() {
     const buscarRefugioMasCercano = () => {
       if (!origenObj) {
         activarModoSeleccionMapa("origen");
-        mostrarToast("❄️ Tocá dónde estás en el mapa para llevarte al lugar fresco más cercano.");
+        mostrarToast("Toca donde estas en el mapa para llevarte al refugio fresco mas cercano.");
         return;
       }
       const abiertos = refugios.filter(estaAbiertoAhora).map((r) => ({ nombre: r.nombre, lat: r.lat, lon: r.lon }));
@@ -2078,7 +2378,8 @@ function configurarEventos() {
           mejorRefugio = r;
         }
       }
-      establecerDestino(mejorRefugio.nombre, mejorRefugio.lat, mejorRefugio.lon);
+      const { arista } = aristaMasCercana([mejorRefugio.lat, mejorRefugio.lon]);
+      establecerDestino(mejorRefugio.nombre, mejorRefugio.lat, mejorRefugio.lon, arista);
       calcularYRutar(true);
     };
 
@@ -2101,12 +2402,18 @@ function distanciaHaversine([lat1, lon1], [lat2, lon2]) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function nodoMasCercano(coords) {
+function elegirNodoEntradaYSalida(obj) {
+  if (obj.arista && grafo.nodos[obj.arista.u] && grafo.nodos[obj.arista.v]) {
+    const du = distanciaHaversine([obj.lat, obj.lon], grafo.nodos[obj.arista.u]);
+    const dv = distanciaHaversine([obj.lat, obj.lon], grafo.nodos[obj.arista.v]);
+    return du <= dv ? obj.arista.u : obj.arista.v;
+  }
+
   let mejorId = null;
   let minD = Infinity;
   for (const [id, nCoords] of Object.entries(grafo.nodos)) {
     if (!adyacencia[id] || adyacencia[id].length === 0) continue;
-    const d = distanciaHaversine(coords, nCoords);
+    const d = distanciaHaversine([obj.lat, obj.lon], nCoords);
     if (d < minD) {
       minD = d;
       mejorId = id;
@@ -2244,30 +2551,30 @@ function generarPasosNavegacion(tramos) {
     if (i < grupos.length - 1) {
       const siguiente = grupos[i + 1];
       const delta = ((siguiente.rumboEntrada - actual.rumboSalida + 540) % 360) - 180;
-      let giroTexto = "continuá";
-      let icono = "⬆️";
+      let giroTexto = "continua";
+      let icono = "RECTO";
 
       if (delta > 32 && delta <= 135) {
-        giroTexto = "doblá a la derecha";
-        icono = "↱";
+        giroTexto = "dobla a la derecha";
+        icono = "DERECHA";
       } else if (delta < -32 && delta >= -135) {
-        giroTexto = "doblá a la izquierda";
-        icono = "↰";
+        giroTexto = "dobla a la izquierda";
+        icono = "IZQUIERDA";
       } else if (Math.abs(delta) > 135) {
-        giroTexto = "retomá";
-        icono = "↩️";
+        giroTexto = "retoma";
+        icono = "GIRO";
       }
 
       pasos.push({
         icono,
-        principal: `Seguí ${distRedondeada} m por ${actual.nombre} y ${giroTexto} en ${siguiente.nombre}`,
-        secundario: `Paso ${i + 1} de ${grupos.length} · Tocá para ${listaPasosExpandida ? "contraer" : "ver todos los giros"}`
+        principal: `Segui ${distRedondeada} m por ${actual.nombre} y ${giroTexto} en ${siguiente.nombre}`,
+        secundario: `Paso ${i + 1} de ${grupos.length} - Toca para ${listaPasosExpandida ? "contraer" : "ver todos los giros"}`
       });
     } else {
       pasos.push({
-        icono: "🏁",
-        principal: `Caminá ${distRedondeada} m por ${actual.nombre} hasta llegar a destino`,
-        secundario: `Tramo final · ${destinoObj ? destinoObj.nombre : ""}`
+        icono: "LLEGADA",
+        principal: `Camina ${distRedondeada} m por ${actual.nombre} hasta llegar a destino`,
+        secundario: `Tramo final - ${destinoObj ? destinoObj.nombre : ""}`
       });
     }
   }
@@ -2289,9 +2596,9 @@ function renderizarBarraPasoAPaso(pasos) {
   if (listaPasosExpandida && pasos.length > 1) {
     const resto = pasos
       .slice(1)
-      .map((p) => `${p.icono} ${escapeHTML(p.principal)}`)
+      .map((p) => `[${p.icono}] ${escapeHTML(p.principal)}`)
       .join("<br>");
-    secEl.innerHTML = `<div style="margin-top:4px;line-height:1.45;color:#e2e8f0;">${resto}</div>`;
+    secEl.innerHTML = `<div style="margin-top:4px;line-height:1.45;">${resto}</div>`;
   } else {
     secEl.textContent = p0.secundario;
   }
@@ -2301,31 +2608,57 @@ function renderizarBarraPasoAPaso(pasos) {
 window.compartirWhatsApp = function (nombreDestino, porcentajeSombra, minutos, metros, ahorroTexto = "") {
   const extraAhorro = ahorroTexto ? ` (${ahorroTexto})` : "";
   const linkMapa = construirUrlCompartible();
-  const texto = `🌿 *SendaVerde América* (por Herrgero): Recorrido desde *${origenObj.nombre}* hasta *${nombreDestino}* (${metros} m · ~${minutos} min · ${porcentajeSombra}% sombra${extraAhorro}).\n🗺️ Ver ruta en el mapa: ${linkMapa}`;
+  const texto = `SendaVerde America (por Herrgero): Recorrido desde ${origenObj.nombre} hasta ${nombreDestino} (${metros} m - ~${minutos} min - ${porcentajeSombra}% sombra${extraAhorro}). Ver ruta en el mapa: ${linkMapa}`;
   window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank", "noopener,noreferrer");
 };
 
 function calcularYRutar(ajustarZoom = true) {
   if (!origenObj || !destinoObj || !grafo) return;
 
-  const nodoInicio = nodoMasCercano([origenObj.lat, origenObj.lon]);
-  const nodoFin = nodoMasCercano([destinoObj.lat, destinoObj.lon]);
+  const nodoInicio = elegirNodoEntradaYSalida(origenObj);
+  const nodoFin = elegirNodoEntradaYSalida(destinoObj);
   const tramos = dijkstra(nodoInicio, nodoFin, modoRuta);
 
   capaRutaGroup.clearLayers();
-  if (tramos.length === 0) return;
 
-  const puntosRuta = [];
+  // Conectar punto exacto (altura en cuadra) con el nodo de inicio y fin de la ruta
+  const puntosRuta = [[origenObj.lat, origenObj.lon]];
   for (const t of tramos) {
     puntosRuta.push(...t.c);
   }
+  puntosRuta.push([destinoObj.lat, destinoObj.lon]);
 
-  const metricasActual = resumirMetricasTramos(tramos);
+  const tramosConExtremos = [...tramos];
+  const distAccesoInicio =
+    grafo.nodos[nodoInicio] ? distanciaHaversine([origenObj.lat, origenObj.lon], grafo.nodos[nodoInicio]) : 0;
+  const distAccesoFin =
+    grafo.nodos[nodoFin] ? distanciaHaversine(grafo.nodos[nodoFin], [destinoObj.lat, destinoObj.lon]) : 0;
+
+  if (distAccesoInicio > 3 && grafo.nodos[nodoInicio]) {
+    tramosConExtremos.unshift({
+      d: distAccesoInicio,
+      s: origenObj.arista ? calcularSombraArborea(origenObj.arista) : 0.5,
+      k: origenObj.arista ? origenObj.arista.k : 0.5,
+      n: origenObj.nombre,
+      c: [[origenObj.lat, origenObj.lon], grafo.nodos[nodoInicio]]
+    });
+  }
+  if (distAccesoFin > 3 && grafo.nodos[nodoFin]) {
+    tramosConExtremos.push({
+      d: distAccesoFin,
+      s: destinoObj.arista ? calcularSombraArborea(destinoObj.arista) : 0.5,
+      k: destinoObj.arista ? destinoObj.arista.k : 0.5,
+      n: destinoObj.nombre,
+      c: [grafo.nodos[nodoFin], [destinoObj.lat, destinoObj.lon]]
+    });
+  }
+
+  const metricasActual = resumirMetricasTramos(tramosConExtremos);
 
   let badgeComparadorHtml = "";
   let ahorroWhatsapp = "";
 
-  if (!estadoSolar.modoEfectivoNoche) {
+  if (!estadoSolar.modoEfectivoNoche && tramos.length > 0) {
     if (modoRuta !== "directa") {
       const tramosDirecta = dijkstra(nodoInicio, nodoFin, "directa");
       const metricasDirecta = resumirMetricasTramos(tramosDirecta);
@@ -2334,19 +2667,19 @@ function calcularYRutar(ajustarZoom = true) {
 
       if (ahorroTemp >= 0.2 || ahorroSolMetros >= 15) {
         const partes = [];
-        if (ahorroTemp >= 0.2) partes.push(`❄️ -${ahorroTemp.toFixed(1)}°C menos`);
-        if (ahorroSolMetros >= 15) partes.push(`☀️ -${ahorroSolMetros} m de sol directo`);
-        ahorroWhatsapp = partes.join(" · ");
-        badgeComparadorHtml = `<div style="font-size:0.72rem;font-weight:700;color:#a7f3d0;background:rgba(16,185,129,0.16);border:1px solid rgba(52,211,153,0.35);border-radius:8px;padding:3px 8px;">Ahorro vs. camino directo: <strong>${escapeHTML(ahorroWhatsapp)}</strong></div>`;
+        if (ahorroTemp >= 0.2) partes.push(`-${ahorroTemp.toFixed(1)}°C menos`);
+        if (ahorroSolMetros >= 15) partes.push(`-${ahorroSolMetros} m de sol directo`);
+        ahorroWhatsapp = partes.join(" - ");
+        badgeComparadorHtml = `<div style="font-size:0.78rem;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(16,185,129,0.16);">Ahorro vs. camino directo: <strong>${escapeHTML(ahorroWhatsapp)}</strong></div>`;
       } else {
-        badgeComparadorHtml = `<div style="font-size:0.71rem;font-weight:600;color:#cbd5e1;">✅ Este ya es el trayecto óptimo disponible en esta zona.</div>`;
+        badgeComparadorHtml = `<div style="font-size:0.76rem;opacity:0.85;">Este ya es el trayecto optimo disponible en esta zona.</div>`;
       }
     } else {
       const tramosSombra = dijkstra(nodoInicio, nodoFin, "sombra");
       const metricasSombra = resumirMetricasTramos(tramosSombra);
       const difTemp = +(metricasActual.tempMedia - metricasSombra.tempMedia).toFixed(1);
       if (difTemp >= 0.3) {
-        badgeComparadorHtml = `<div style="font-size:0.71rem;font-weight:700;color:#fef08a;background:rgba(250,204,21,0.14);border:1px solid rgba(250,204,21,0.35);border-radius:8px;padding:3px 8px;">💡 Tip: en modo <strong>🌳 Más sombra</strong> bajás <strong>${difTemp.toFixed(1)}°C</strong> en este viaje.</div>`;
+        badgeComparadorHtml = `<div style="font-size:0.78rem;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(245,158,11,0.18);">Consejo: en modo <strong>Mas sombra</strong> bajas <strong>${difTemp.toFixed(1)}°C</strong> en este viaje.</div>`;
       }
     }
   }
@@ -2368,7 +2701,7 @@ function calcularYRutar(ajustarZoom = true) {
       lineJoin: "round"
     }).addTo(capaRutaGroup);
   } else {
-    for (const t of tramos) {
+    for (const t of tramosConExtremos) {
       const val = modoRuta === "fresca" ? calcularFrescuraTermica(t, t.s) : t.s;
       const colorTramo = modoRuta === "directa" ? "#0284c7" : colorPorValor(val);
       L.polyline(t.c, {
@@ -2381,7 +2714,7 @@ function calcularYRutar(ajustarZoom = true) {
     }
   }
 
-  pasosRutaActivos = generarPasosNavegacion(tramos);
+  pasosRutaActivos = generarPasosNavegacion(tramosConExtremos);
   renderizarBarraPasoAPaso(pasosRutaActivos);
 
   const porcentajeSombra = metricasActual.pctSombra;
@@ -2395,21 +2728,21 @@ function calcularYRutar(ajustarZoom = true) {
   cerrarInspector();
 
   const nombresModo = {
-    sombra: "🌳 Más sombra",
-    fresca: "❄️ Más fresca",
-    directa: "⚡ Más directa"
+    sombra: "Mas sombra",
+    fresca: "Mas fresca",
+    directa: "Mas corta"
   };
 
   const burbuja = document.getElementById("burbuja-ruta");
   burbuja.classList.remove("oculto");
   burbuja.innerHTML = `
     <div class="ruta-compacta-top">
-      <span>${nombresModo[modoRuta]} · ${escapeHTML(origenObj.nombre)} → ${escapeHTML(destinoObj.nombre)}</span>
-      <button class="btn-close" style="width:22px;height:22px;font-size:0.75rem;" onclick="document.getElementById('burbuja-ruta').classList.add('oculto')">✕</button>
+      <span><strong>${nombresModo[modoRuta]}</strong>: ${escapeHTML(origenObj.nombre)} hacia ${escapeHTML(destinoObj.nombre)}</span>
+      <button class="btn-close" onclick="document.getElementById('burbuja-ruta').classList.add('oculto')">Cerrar</button>
     </div>
     <div class="ruta-compacta-stats">
-      <span>🌳 ${porcentajeSombra}% sombra · ⏱️ ${minutosCaminando} min (${Math.round(metrosTotales)} m) · 🌡️ ${tempPromedioRuta}°C</span>
-      <button class="btn-wsp-mini" id="btn-wsp-ruta">📲 WhatsApp</button>
+      <span>${porcentajeSombra}% sombra - ${minutosCaminando} min (${Math.round(metrosTotales)} m) - ${tempPromedioRuta}°C</span>
+      <button class="btn-wsp-mini" id="btn-wsp-ruta">Compartir WhatsApp</button>
     </div>
     ${badgeComparadorHtml}
   `;
