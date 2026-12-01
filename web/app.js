@@ -26,6 +26,7 @@ let ultimaPosGpsRecalculo = null;
 
 // Pasos de navegación activa
 let pasosRutaActivos = [];
+let listaPasosExpandida = false;
 
 let tempAmbienteReal = 22.0;
 let termicaReal = 22.0;
@@ -43,6 +44,7 @@ let reportesAnegamientosActivos = JSON.parse(localStorage.getItem("sendaverde_ag
 let historialAnegamientos = JSON.parse(localStorage.getItem("sendaverde_agua_historial") || "{}");
 
 const DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000;
+const BOUNDS_AMERICA = { minLat: -35.53, maxLat: -35.45, minLon: -63.03, maxLon: -62.92 };
 
 const API_BASE =
   window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
@@ -50,6 +52,92 @@ const API_BASE =
     : "https://sendaverde-api.onrender.com";
 
 let toastTimer = null;
+
+// --- UTILIDADES DE SEGURIDAD Y ESTRUCTURAS DE DATOS ---
+function escapeHTML(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizarUrlExterna(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol === "https:" || u.protocol === "http:") return u.href;
+  } catch (_) {}
+  return "#";
+}
+
+function dentroDeAmerica(lat, lon) {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= BOUNDS_AMERICA.minLat &&
+    lat <= BOUNDS_AMERICA.maxLat &&
+    lon >= BOUNDS_AMERICA.minLon &&
+    lon <= BOUNDS_AMERICA.maxLon
+  );
+}
+
+class MinHeap {
+  constructor() {
+    this.heap = [];
+  }
+  get size() {
+    return this.heap.length;
+  }
+  push(node, priority) {
+    this.heap.push({ node, priority });
+    this._bubbleUp(this.heap.length - 1);
+  }
+  pop() {
+    if (this.heap.length === 0) return null;
+    const min = this.heap[0];
+    const end = this.heap.pop();
+    if (this.heap.length > 0) {
+      this.heap[0] = end;
+      this._sinkDown(0);
+    }
+    return min;
+  }
+  _bubbleUp(idx) {
+    const element = this.heap[idx];
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >> 1;
+      const parent = this.heap[parentIdx];
+      if (element.priority >= parent.priority) break;
+      this.heap[parentIdx] = element;
+      this.heap[idx] = parent;
+      idx = parentIdx;
+    }
+  }
+  _sinkDown(idx) {
+    const length = this.heap.length;
+    const element = this.heap[idx];
+    while (true) {
+      const leftIdx = (idx << 1) + 1;
+      const rightIdx = leftIdx + 1;
+      let swap = null;
+      if (leftIdx < length && this.heap[leftIdx].priority < element.priority) {
+        swap = leftIdx;
+      }
+      if (
+        rightIdx < length &&
+        this.heap[rightIdx].priority < (swap === null ? element.priority : this.heap[leftIdx].priority)
+      ) {
+        swap = rightIdx;
+      }
+      if (swap === null) break;
+      this.heap[idx] = this.heap[swap];
+      this.heap[swap] = element;
+      idx = swap;
+    }
+  }
+}
 
 function mostrarToast(texto, duracionMs = 3600) {
   const el = document.getElementById("toast-mensaje");
@@ -115,6 +203,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   await obtenerClimaRealAmerica();
   await cargarDatos();
   configurarEventos();
+  aplicarParametrosURL();
   verificarExpiracionAnegamientos();
   cargarNoticiasClimaticasArgentina();
 
@@ -185,6 +274,57 @@ function actualizarBrujulaVisual() {
   if (dial) {
     dial.style.transform = `rotate(${-bearing}deg)`;
   }
+}
+
+// --- DEEP LINKING POR URL ---
+function aplicarParametrosURL() {
+  const params = new URLSearchParams(window.location.search);
+  const oParam = params.get("o");
+  const dParam = params.get("d");
+  const mParam = params.get("m");
+
+  if (mParam && ["sombra", "fresca", "directa"].includes(mParam)) {
+    modoRuta = mParam;
+    document.querySelectorAll(".mode-pill").forEach((b) => {
+      b.classList.toggle("activo", b.dataset.modo === mParam);
+    });
+  }
+
+  const parseCoord = (raw) => {
+    if (!raw) return null;
+    const partes = raw.split(",").map(Number);
+    if (partes.length === 2 && dentroDeAmerica(partes[0], partes[1])) {
+      return partes;
+    }
+    return null;
+  };
+
+  const cOrigen = parseCoord(oParam);
+  const cDestino = parseCoord(dParam);
+
+  if (cOrigen) {
+    const { arista, distancia } = aristaMasCercana(cOrigen);
+    const nomO = arista && distancia < 70 ? arista.n : "Salida compartida";
+    establecerOrigen(nomO, cOrigen[0], cOrigen[1]);
+  }
+  if (cDestino) {
+    const { arista, distancia } = aristaMasCercana(cDestino);
+    const nomD = arista && distancia < 70 ? arista.n : "Destino compartido";
+    establecerDestino(nomD, cDestino[0], cDestino[1]);
+  }
+
+  if (origenObj && destinoObj) {
+    calcularYRutar(true);
+    mostrarToast("🔗 Ruta compartida cargada en el mapa.");
+  }
+}
+
+function construirUrlCompartible() {
+  if (!origenObj || !destinoObj) return window.location.origin + window.location.pathname;
+  const base = window.location.origin + window.location.pathname;
+  const oStr = `${origenObj.lat.toFixed(5)},${origenObj.lon.toFixed(5)}`;
+  const dStr = `${destinoObj.lat.toFixed(5)},${destinoObj.lon.toFixed(5)}`;
+  return `${base}?o=${oStr}&d=${dStr}&m=${encodeURIComponent(modoRuta)}`;
 }
 
 // --- ALERTAS SMN Y NOTICIAS CLIMÁTICAS DE ARGENTINA ---
@@ -269,7 +409,7 @@ async function cargarNoticiasClimaticasArgentina() {
 
   if (alertaSMNActiva.nivel !== "ninguna") {
     alertaBox.classList.add("alerta-activa");
-    alertaBox.innerHTML = `<strong>América · Rivadavia:</strong> ${alertaSMNActiva.texto}. Tomá precauciones antes de salir.`;
+    alertaBox.innerHTML = `<strong>América · Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)}. Tomá precauciones antes de salir.`;
   } else {
     alertaBox.classList.remove("alerta-activa");
     alertaBox.innerHTML = "✅ <strong>América · Partido de Rivadavia:</strong> Sin alerta registrada en este momento.";
@@ -290,10 +430,13 @@ async function cargarNoticiasClimaticasArgentina() {
             hour: "2-digit",
             minute: "2-digit"
           });
+          const linkSeguro = sanitizarUrlExterna(item.link);
+          const tituloSeguro = escapeHTML(item.title);
+          const autorSeguro = escapeHTML(item.author || "Reporte climático");
           return `
-            <a class="noticia-item" href="${item.link}" target="_blank" rel="noopener">
-              <div class="noticia-titulo">${item.title}</div>
-              <div class="noticia-meta">${item.author || "Reporte climático"} · ${fecha}</div>
+            <a class="noticia-item" href="${linkSeguro}" target="_blank" rel="noopener noreferrer">
+              <div class="noticia-titulo">${tituloSeguro}</div>
+              <div class="noticia-meta">${autorSeguro} · ${escapeHTML(fecha)}</div>
             </a>
           `;
         })
@@ -303,11 +446,11 @@ async function cargarNoticiasClimaticasArgentina() {
   } catch (_) {}
 
   listaEl.innerHTML = `
-    <a class="noticia-item" href="https://www.smn.gob.ar/alertas" target="_blank" rel="noopener">
+    <a class="noticia-item" href="https://www.smn.gob.ar/alertas" target="_blank" rel="noopener noreferrer">
       <div class="noticia-titulo">Sistema de Alerta Temprana (SAT) · Servicio Meteorológico Nacional</div>
       <div class="noticia-meta">Consultá el mapa oficial de alertas para Buenos Aires y todo el país</div>
     </a>
-    <a class="noticia-item" href="https://www.smn.gob.ar/pronostico" target="_blank" rel="noopener">
+    <a class="noticia-item" href="https://www.smn.gob.ar/pronostico" target="_blank" rel="noopener noreferrer">
       <div class="noticia-titulo">Pronóstico trimestral y monitoreo de temperaturas extremas en Argentina</div>
       <div class="noticia-meta">SMN Argentina · Seguimiento de olas de calor y precipitaciones</div>
     </a>
@@ -344,7 +487,7 @@ function abrirModalLogin() {
   if (usuarioVecino && usuarioVecino.email) {
     zona.innerHTML = `
       <div style="background:rgba(16,185,129,0.16);border:1px solid #34d399;padding:10px;border-radius:12px;font-size:0.82rem;margin-bottom:8px;">
-        ✅ Sesión activa como <strong>${usuarioVecino.email}</strong><br>
+        ✅ Sesión activa como <strong>${escapeHTML(usuarioVecino.email)}</strong><br>
         <span style="color:#94a3b8;font-size:0.74rem;">Tus reportes tienen sello de vecino verificado.</span>
       </div>
       <button class="btn-reporte" style="width:100%;" onclick="cerrarSesionVecino()">Cerrar sesión</button>
@@ -352,7 +495,7 @@ function abrirModalLogin() {
   } else {
     zona.innerHTML = `
       <div class="input-box" style="margin-bottom:8px;">
-        <input type="email" id="input-gmail-vecino" placeholder="tu.nombre@gmail.com" autocomplete="email" />
+        <input type="email" id="input-gmail-vecino" placeholder="tu.nombre@gmail.com" autocomplete="email" maxlength="100" />
       </div>
       <button class="btn-google-signin" onclick="confirmarLoginGmail()">
         <svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/><path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/></svg>
@@ -364,7 +507,8 @@ function abrirModalLogin() {
 
 window.confirmarLoginGmail = function () {
   const email = (document.getElementById("input-gmail-vecino").value || "").trim().toLowerCase();
-  if (!email.includes("@") || !email.includes(".")) {
+  const regexEmail = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+  if (!regexEmail.test(email) || email.length > 100) {
     mostrarToast("⚠️ Ingresá un correo Gmail válido para validar tu identidad.");
     return;
   }
@@ -583,9 +727,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=18"),
-      fetch("refugios.json?v=18"),
-      fetch("comercios.json?v=18").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=19"),
+      fetch("refugios.json?v=19"),
+      fetch("comercios.json?v=19").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -696,11 +840,15 @@ function aristaMasCercana(coords) {
 }
 
 function registrarReporteAnegamiento(direccionTexto, coords) {
+  if (!dentroDeAmerica(coords[0], coords[1])) {
+    mostrarToast("⚠️ El punto seleccionado está fuera de América.");
+    return;
+  }
   exigirVecinoVerificado(async () => {
     const { arista } = aristaMasCercana(coords);
     if (!arista) return;
 
-    const dirFinal = direccionTexto || arista.n;
+    const dirFinal = (direccionTexto || arista.n).slice(0, 80);
     try {
       await fetch(`${API_BASE}/api/reportes/agua`, {
         method: "POST",
@@ -744,16 +892,17 @@ function verificarExpiracionAnegamientos() {
   const rep = reportesAnegamientosActivos[reportesAnegamientosActivos.length - 1];
   const minsRestantes = Math.max(0, Math.round((rep.expira - ahora) / 60000));
   const veces = historialAnegamientos[rep.aristaId] || 1;
+  const idSeguro = escapeHTML(rep.aristaId);
 
   banner.classList.remove("oculto");
   banner.innerHTML = `
     <div class="banner-agua-top">
-      <span>🌊 ¿<strong>${rep.direccion}</strong> sigue inundada? (${minsRestantes}m · ${veces} reg.)</span>
+      <span>🌊 ¿<strong>${escapeHTML(rep.direccion)}</strong> sigue inundada? (${minsRestantes}m · ${veces} reg.)</span>
       <button class="btn-close" onclick="document.getElementById('banner-verificacion-agua').classList.add('oculto')">✕</button>
     </div>
     <div class="banner-agua-btns">
-      <button class="btn-agua-ok" onclick="confirmarSigueInundada('${rep.aristaId}')">💧 Sí, sigue (+30m)</button>
-      <button class="btn-agua-no" onclick="marcarYaBajoAgua('${rep.aristaId}')">☀️ Ya bajó el agua</button>
+      <button class="btn-agua-ok" onclick="confirmarSigueInundada('${idSeguro}')">💧 Sí, sigue (+30m)</button>
+      <button class="btn-agua-no" onclick="marcarYaBajoAgua('${idSeguro}')">☀️ Ya bajó el agua</button>
     </div>
   `;
 }
@@ -812,7 +961,7 @@ function dibujarCapaAnegamientos() {
       })
         .addTo(capaAnegamientosGroup)
         .bindPopup(
-          `🌊 <strong>${a.n}</strong><br>` +
+          `🌊 <strong>${escapeHTML(a.n)}</strong><br>` +
           `Riesgo topográfico bajo: <strong>${Math.round(riesgoTopografico * 100)}%</strong>${cotaTxt}<br>` +
           `Reportes vecinales históricos: <strong>${vecesReportada}</strong>`
         );
@@ -841,7 +990,7 @@ function dibujarCapaAnegamientos() {
 
       L.marker([r.lat, r.lon], { icon: iconAgua, zIndexOffset: 950 })
         .addTo(capaAnegamientosGroup)
-        .bindPopup(`🌊 <strong>${r.direccion}</strong><br>Anegamiento activo (${mins} min restantes)<br>Historial: ${veces}x`);
+        .bindPopup(`🌊 <strong>${escapeHTML(r.direccion)}</strong><br>Anegamiento activo (${mins} min restantes)<br>Historial: ${veces}x`);
     });
 }
 
@@ -857,7 +1006,7 @@ function dibujarRefugiosAbiertos() {
   abiertos.forEach((r) => {
     const icono = L.divIcon({
       className: "pin-refugio-wrap",
-      html: `<div class="pin-refugio-head"><span>❄️</span></div><span class="pin-refugio-tag">${r.nombre}</span>`,
+      html: `<div class="pin-refugio-head"><span>❄️</span></div><span class="pin-refugio-tag">${escapeHTML(r.nombre)}</span>`,
       iconSize: [30, 30],
       iconAnchor: [14, 28]
     });
@@ -890,7 +1039,7 @@ function dibujarComercios() {
 
     const icon = L.divIcon({
       className: "poi-comercio",
-      html: `<span class="poi-pin-mini" style="background:${colorPin}"></span><span class="poi-label">${c.n}${sufijo}</span>`,
+      html: `<span class="poi-pin-mini" style="background:${colorPin}"></span><span class="poi-label">${escapeHTML(c.n)}${sufijo}</span>`,
       iconSize: [175, 22],
       iconAnchor: [7, 14]
     });
@@ -1080,6 +1229,7 @@ function abrirDrawerLugar(lugar) {
     colabBox.innerHTML = "";
   } else {
     const estado = reportesClimaComercios[lugar.id];
+    const idSeguro = escapeHTML(lugar.id);
     if (estado === "si") {
       tags.innerHTML = `<span class="tag-item">❄️ Climatizado (vecino verificado)</span>`;
     } else if (estado === "no") {
@@ -1089,10 +1239,10 @@ function abrirDrawerLugar(lugar) {
     }
 
     colabBox.innerHTML = `
-      <button class="btn-colab-clima ${estado === "si" ? "activo-si" : ""}" onclick="reportarClimaComercio('${lugar.id}', 'si')">
+      <button class="btn-colab-clima ${estado === "si" ? "activo-si" : ""}" onclick="reportarClimaComercio('${idSeguro}', 'si')">
         ❄️ Está climatizado
       </button>
-      <button class="btn-colab-clima ${estado === "no" ? "activo-no" : ""}" onclick="reportarClimaComercio('${lugar.id}', 'no')">
+      <button class="btn-colab-clima ${estado === "no" ? "activo-no" : ""}" onclick="reportarClimaComercio('${idSeguro}', 'no')">
         🌡️ No está climatizado
       </button>
     `;
@@ -1164,6 +1314,7 @@ function abrirInspectorCuadra(arista, coords) {
   const riesgoPct = Math.round((arista.riesgo_agua || 0) * 100);
   const cotaInfo = arista.elev_m ? ` · Cota ${arista.elev_m}m` : "";
   const nombreCalle = arista.n || "Calle de América";
+  const idSeguro = escapeHTML(arista.id);
 
   if (marcadorInspeccion) map.removeLayer(marcadorInspeccion);
   marcadorInspeccion = L.circleMarker(coords, {
@@ -1178,7 +1329,7 @@ function abrirInspectorCuadra(arista, coords) {
   panel.classList.remove("oculto");
   panel.innerHTML = `
     <div class="modal-header">
-      <span class="modal-titulo">📍 ${nombreCalle}${cotaInfo}</span>
+      <span class="modal-titulo">📍 ${escapeHTML(nombreCalle)}${cotaInfo}</span>
       <button class="btn-close" onclick="cerrarInspector()">✕</button>
     </div>
     <div class="burbuja-metricas">
@@ -1196,25 +1347,28 @@ function abrirInspectorCuadra(arista, coords) {
       </div>
     </div>
     <div class="acciones-ab-rapidas">
-      <button class="btn-ab-punto origen" onclick="usarPuntoComoOrigen('${nombreCalle.replace(/'/g, "\\'")}', ${coords[0]}, ${coords[1]})">
-        🟢 Salir desde acá
-      </button>
-      <button class="btn-ab-punto destino" onclick="usarPuntoComoDestino('${nombreCalle.replace(/'/g, "\\'")}', ${coords[0]}, ${coords[1]})">
-        🏁 Ir hasta acá
-      </button>
+      <button class="btn-ab-punto origen" id="btn-insp-origen">🟢 Salir desde acá</button>
+      <button class="btn-ab-punto destino" id="btn-insp-destino">🏁 Ir hasta acá</button>
     </div>
     <div class="acciones-reporte">
-      <button class="btn-reporte" onclick="reportarCuadra('${arista.id}', 0.15)">
+      <button class="btn-reporte" onclick="reportarCuadra('${idSeguro}', 0.15)">
         🪓 Menos sombra (poda)
       </button>
-      <button class="btn-reporte" onclick="reportarCuadra('${arista.id}', 0.88)">
+      <button class="btn-reporte" onclick="reportarCuadra('${idSeguro}', 0.88)">
         🌿 Más árboles
       </button>
     </div>
-    <button class="btn-whatsapp" style="background:#0284c7;color:#fff;margin-top:6px;" onclick="registrarReporteAnegamiento('${nombreCalle.replace(/'/g, "\\'")}', [${coords[0]}, ${coords[1]}]); cerrarInspector();">
+    <button class="btn-whatsapp" id="btn-insp-agua" style="background:#0284c7;color:#fff;margin-top:6px;">
       🌊 Reportar calle anegada acá (30 min)
     </button>
   `;
+
+  document.getElementById("btn-insp-origen").onclick = () => usarPuntoComoOrigen(nombreCalle, coords[0], coords[1]);
+  document.getElementById("btn-insp-destino").onclick = () => usarPuntoComoDestino(nombreCalle, coords[0], coords[1]);
+  document.getElementById("btn-insp-agua").onclick = () => {
+    registrarReporteAnegamiento(nombreCalle, coords);
+    cerrarInspector();
+  };
 }
 
 window.usarPuntoComoOrigen = function (nombre, lat, lon) {
@@ -1290,7 +1444,7 @@ function establecerOrigen(nombre, lat, lon) {
   } else {
     marcadorOrigen.setLatLng([lat, lon]);
   }
-  marcadorOrigen.bindPopup(`🟢 Punto A: ${nombre}`);
+  marcadorOrigen.bindPopup(`🟢 Punto A: ${escapeHTML(nombre)}`);
 }
 
 function establecerDestino(nombre, lat, lon) {
@@ -1307,7 +1461,7 @@ function establecerDestino(nombre, lat, lon) {
   } else {
     marcadorDestino.setLatLng([lat, lon]);
   }
-  marcadorDestino.bindPopup(`🏁 Punto B: ${nombre}`);
+  marcadorDestino.bindPopup(`🏁 Punto B: ${escapeHTML(nombre)}`);
 }
 
 // --- GPS EN VIVO ---
@@ -1379,6 +1533,17 @@ function configurarEventos() {
     document.getElementById("sugerencias-destino"),
     false
   );
+
+  // Desplegar lista completa de pasos al tocar la barra superior
+  const barraPasos = document.getElementById("barra-paso-a-paso");
+  if (barraPasos) {
+    barraPasos.style.cursor = "pointer";
+    barraPasos.addEventListener("click", () => {
+      if (pasosRutaActivos.length <= 1) return;
+      listaPasosExpandida = !listaPasosExpandida;
+      renderizarBarraPasoAPaso(pasosRutaActivos);
+    });
+  }
 
   // Brújula y rotación de mapa
   document.getElementById("btn-brujula").addEventListener("click", () => {
@@ -1694,31 +1859,29 @@ function nodoMasCercano(coords) {
   return mejorId;
 }
 
+// --- DIJKSTRA CON BINARY MIN-HEAP O(E log V) ---
 function dijkstra(inicioId, finId, tipo) {
   const dist = {};
   const prev = {};
   const visitados = new Set();
+  const pq = new MinHeap();
 
   for (const id of Object.keys(grafo.nodos)) {
     dist[id] = Infinity;
   }
   dist[inicioId] = 0;
+  pq.push(inicioId, 0);
 
   const hayAlertaLluvia =
     alertaSMNActiva.texto.includes("tormenta") ||
     alertaSMNActiva.texto.includes("lluvia") ||
     (weatherCodeReal >= 51 && weatherCodeReal <= 99);
 
-  while (true) {
-    let u = null;
-    let mejor = Infinity;
-    for (const [id, d] of Object.entries(dist)) {
-      if (!visitados.has(id) && d < mejor) {
-        mejor = d;
-        u = id;
-      }
-    }
-    if (u === null || u === finId) break;
+  while (pq.size > 0) {
+    const actual = pq.pop();
+    const u = actual.node;
+    if (visitados.has(u)) continue;
+    if (u === finId) break;
     visitados.add(u);
 
     for (const arista of adyacencia[u] || []) {
@@ -1741,6 +1904,7 @@ function dijkstra(inicioId, finId, tipo) {
       if (alt < dist[arista.to]) {
         dist[arista.to] = alt;
         prev[arista.to] = { nodo: u, arista };
+        pq.push(arista.to, alt);
       }
     }
   }
@@ -1841,7 +2005,7 @@ function generarPasosNavegacion(tramos) {
       pasos.push({
         icono,
         principal: `Seguí ${distRedondeada} m por ${actual.nombre} y ${giroTexto} en ${siguiente.nombre}`,
-        secundario: `Paso ${i + 1} de ${grupos.length} · Destino: ${destinoObj ? destinoObj.nombre : ""}`
+        secundario: `Paso ${i + 1} de ${grupos.length} · Tocá para ${listaPasosExpandida ? "contraer" : "ver todos los giros"}`
       });
     } else {
       pasos.push({
@@ -1864,14 +2028,25 @@ function renderizarBarraPasoAPaso(pasos) {
   const p0 = pasos[0];
   document.getElementById("paso-icono").textContent = p0.icono;
   document.getElementById("paso-principal").textContent = p0.principal;
-  document.getElementById("paso-secundario").textContent = p0.secundario;
+
+  const secEl = document.getElementById("paso-secundario");
+  if (listaPasosExpandida && pasos.length > 1) {
+    const resto = pasos
+      .slice(1)
+      .map((p) => `${p.icono} ${escapeHTML(p.principal)}`)
+      .join("<br>");
+    secEl.innerHTML = `<div style="margin-top:4px;line-height:1.45;color:#e2e8f0;">${resto}</div>`;
+  } else {
+    secEl.textContent = p0.secundario;
+  }
   barra.classList.remove("oculto");
 }
 
 window.compartirWhatsApp = function (nombreDestino, porcentajeSombra, minutos, metros, ahorroTexto = "") {
   const extraAhorro = ahorroTexto ? ` (${ahorroTexto})` : "";
-  const texto = `🌿 *SendaVerde América* (por Belfiori y Asociados): Recorrido desde *${origenObj.nombre}* hasta *${nombreDestino}* (${metros} m · ~${minutos} min · ${porcentajeSombra}% sombra${extraAhorro}).`;
-  window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank", "noopener");
+  const linkMapa = construirUrlCompartible();
+  const texto = `🌿 *SendaVerde América* (por Belfiori y Asociados): Recorrido desde *${origenObj.nombre}* hasta *${nombreDestino}* (${metros} m · ~${minutos} min · ${porcentajeSombra}% sombra${extraAhorro}).\n🗺️ Ver ruta en el mapa: ${linkMapa}`;
+  window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank", "noopener,noreferrer");
 };
 
 function calcularYRutar(ajustarZoom = true) {
@@ -1891,7 +2066,6 @@ function calcularYRutar(ajustarZoom = true) {
 
   const metricasActual = resumirMetricasTramos(tramos);
 
-  // Comparador contra ruta directa (o contra ruta sombra si el usuario eligió directa)
   let badgeComparadorHtml = "";
   let ahorroWhatsapp = "";
 
@@ -1907,7 +2081,7 @@ function calcularYRutar(ajustarZoom = true) {
         if (ahorroTemp >= 0.2) partes.push(`❄️ -${ahorroTemp.toFixed(1)}°C menos`);
         if (ahorroSolMetros >= 15) partes.push(`☀️ -${ahorroSolMetros} m de sol directo`);
         ahorroWhatsapp = partes.join(" · ");
-        badgeComparadorHtml = `<div style="font-size:0.72rem;font-weight:700;color:#a7f3d0;background:rgba(16,185,129,0.16);border:1px solid rgba(52,211,153,0.35);border-radius:8px;padding:3px 8px;">Ahorro vs. camino directo: <strong>${ahorroWhatsapp}</strong></div>`;
+        badgeComparadorHtml = `<div style="font-size:0.72rem;font-weight:700;color:#a7f3d0;background:rgba(16,185,129,0.16);border:1px solid rgba(52,211,153,0.35);border-radius:8px;padding:3px 8px;">Ahorro vs. camino directo: <strong>${escapeHTML(ahorroWhatsapp)}</strong></div>`;
       } else {
         badgeComparadorHtml = `<div style="font-size:0.71rem;font-weight:600;color:#cbd5e1;">✅ Este ya es el trayecto óptimo disponible en esta zona.</div>`;
       }
@@ -1974,15 +2148,17 @@ function calcularYRutar(ajustarZoom = true) {
   burbuja.classList.remove("oculto");
   burbuja.innerHTML = `
     <div class="ruta-compacta-top">
-      <span>${nombresModo[modoRuta]} · ${origenObj.nombre} → ${destinoObj.nombre}</span>
+      <span>${nombresModo[modoRuta]} · ${escapeHTML(origenObj.nombre)} → ${escapeHTML(destinoObj.nombre)}</span>
       <button class="btn-close" style="width:22px;height:22px;font-size:0.75rem;" onclick="document.getElementById('burbuja-ruta').classList.add('oculto')">✕</button>
     </div>
     <div class="ruta-compacta-stats">
       <span>🌳 ${porcentajeSombra}% sombra · ⏱️ ${minutosCaminando} min (${Math.round(metrosTotales)} m) · 🌡️ ${tempPromedioRuta}°C</span>
-      <button class="btn-wsp-mini" onclick="compartirWhatsApp('${destinoObj.nombre.replace(/'/g, "\\'")}', ${porcentajeSombra}, ${minutosCaminando}, ${Math.round(metrosTotales)}, '${ahorroWhatsapp.replace(/'/g, "\\'")}')">
-        📲 WhatsApp
-      </button>
+      <button class="btn-wsp-mini" id="btn-wsp-ruta">📲 WhatsApp</button>
     </div>
     ${badgeComparadorHtml}
   `;
+
+  document.getElementById("btn-wsp-ruta").onclick = () => {
+    compartirWhatsApp(destinoObj.nombre, porcentajeSombra, minutosCaminando, Math.round(metrosTotales), ahorroWhatsapp);
+  };
 }
