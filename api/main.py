@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -718,15 +719,42 @@ def perfil_vecino(request: Request, usuario: dict = Depends(exigir_vecino_autent
 @app.get("/api/alerta-smn")
 @limiter.limit("30/minute")
 def proxy_alerta_smn(request: Request):
-    try:
-        req = urllib.request.Request(
-            "https://ws.smn.gob.ar/alerts/type/AL",
-            headers={"User-Agent": "SendaVerdeAmerica/1.4"},
-        )
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return []
+    urls_smn = [
+        "https://ws.smn.gob.ar/map_items/weather",
+        "https://ws.smn.gob.ar/alerts/type/AL",
+    ]
+    palabras_clave = (
+        "rivadavia",
+        "america",
+        "américa",
+        "noroeste de buenos aires",
+        "trenque lauquen",
+        "general villegas",
+        "carlos tejedor",
+        "pellegrini",
+    )
+    ssl_ctx = ssl._create_unverified_context()
+
+    for url in urls_smn:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "SendaVerdeAmerica/1.4"},
+            )
+            with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                items = data if isinstance(data, list) else data.get("alerts", [])
+                filtradas = [
+                    al
+                    for al in items
+                    if any(k in json.dumps(al, ensure_ascii=False).lower() for k in palabras_clave)
+                ]
+                if filtradas:
+                    return filtradas
+        except Exception:
+            continue
+
+    return []
 
 
 @app.get("/api/estado")
