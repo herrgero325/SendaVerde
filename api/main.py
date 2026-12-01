@@ -26,8 +26,18 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_POSTGRES = bool(DATABASE_URL)
+
 DB_PATH = Path(os.getenv("SENDAVERDE_DB_PATH", str(BASE_DIR / "sendaverde.db")))
 SECRET_FILE = DB_PATH.parent / ".jwt_secret"
 GRAFO_PATH = ROOT_DIR / "web" / "grafo_america.json"
@@ -77,6 +87,54 @@ def obtener_clave_secreta() -> bytes:
 SECRET_KEY = obtener_clave_secreta()
 
 
+class DBAdapter:
+    """Adaptador unificado que traduce consultas entre PostgreSQL (Neon) y SQLite local."""
+
+    def __init__(self, conn, is_pg: bool):
+        self.conn = conn
+        self.is_pg = is_pg
+
+    def _adapt_sql(self, sql: str) -> str:
+        if self.is_pg:
+            return sql.replace("?", "%s")
+        return sql
+
+    def execute(self, sql: str, params: tuple = ()):
+        adapted = self._adapt_sql(sql)
+        if self.is_pg:
+            cur = self.conn.cursor()
+            cur.execute(adapted, params)
+            return cur
+        return self.conn.execute(adapted, params)
+
+
+@contextmanager
+def get_db():
+    if USE_POSTGRES:
+        if psycopg is None:
+            raise RuntimeError("Falta instalar psycopg[binary] para conectar con DATABASE_URL.")
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        try:
+            yield DBAdapter(conn, is_pg=True)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield DBAdapter(conn, is_pg=False)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
 def hashear_password(password: str, salt_hex: Optional[str] = None) -> tuple[str, str]:
     salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
@@ -117,7 +175,6 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
     )
     asunto = f"{codigo} es tu código de verificación · SendaVerde América"
 
-    # Prioridad 1: Brevo API vía HTTPS (puerto 443, compatible con Render Free)
     if BREVO_API_KEY and BREVO_SENDER_EMAIL:
         payload = json.dumps(
             {
@@ -137,7 +194,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 "accept": "application/json",
                 "api-key": BREVO_API_KEY,
                 "content-type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.7",
+                "User-Agent": "SendaVerdeAmerica/1.8",
             },
         )
 
@@ -158,7 +215,6 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 detail="Error de red al conectar con Brevo API. Intentá de nuevo en unos segundos.",
             ) from e
 
-    # Prioridad 2: Gmail SMTP
     if SMTP_USER and SMTP_APP_PASSWORD:
         msg = EmailMessage()
         msg["Subject"] = asunto
@@ -184,7 +240,6 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 detail="No se pudo enviar el correo vía Gmail SMTP. Intentá de nuevo en unos segundos.",
             ) from e
 
-    # Prioridad 3: Resend API
     if RESEND_API_KEY:
         payload = json.dumps(
             {
@@ -202,7 +257,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
             headers={
                 "Authorization": f"Bearer {RESEND_API_KEY}",
                 "Content-Type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.7",
+                "User-Agent": "SendaVerdeAmerica/1.8",
             },
         )
 
@@ -287,11 +342,18 @@ def cargar_catalogos_urbanos() -> None:
 
 
 def init_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
+    if not USE_POSTGRES:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    pk_auto = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    bigint_type = "BIGINT" if USE_POSTGRES else "INTEGER"
+
+    with get_db() as db:
+        if not USE_POSTGRES:
+            db.execute("PRAGMA journal_mode=WAL;")
+
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS usuarios (
                 email TEXT PRIMARY KEY,
                 username TEXT DEFAULT '',
@@ -299,63 +361,50 @@ def init_db() -> None:
                 salt TEXT NOT NULL,
                 verificado INTEGER NOT NULL DEFAULT 0,
                 otp_hash TEXT DEFAULT '',
-                otp_expira_ms INTEGER DEFAULT 0,
-                creado_ms INTEGER NOT NULL
+                otp_expira_ms {bigint_type} DEFAULT 0,
+                creado_ms {bigint_type} NOT NULL
             )
             """
         )
-        u_cols = {row[1] for row in conn.execute("PRAGMA table_info(usuarios)").fetchall()}
-        if "username" not in u_cols:
-            conn.execute("ALTER TABLE usuarios ADD COLUMN username TEXT DEFAULT ''")
-        if "verificado" not in u_cols:
-            conn.execute("ALTER TABLE usuarios ADD COLUMN verificado INTEGER NOT NULL DEFAULT 0")
-        if "otp_hash" not in u_cols:
-            conn.execute("ALTER TABLE usuarios ADD COLUMN otp_hash TEXT DEFAULT ''")
-        if "otp_expira_ms" not in u_cols:
-            conn.execute("ALTER TABLE usuarios ADD COLUMN otp_expira_ms INTEGER DEFAULT 0")
 
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS reportes_sombra (
                 arista_id TEXT PRIMARY KEY,
                 valor REAL NOT NULL,
                 autor TEXT NOT NULL,
-                actualizado_ms INTEGER NOT NULL,
+                actualizado_ms {bigint_type} NOT NULL,
                 hora_reporte TEXT DEFAULT '',
                 elevacion_solar REAL DEFAULT 45.0
             )
             """
         )
-        s_cols = {row[1] for row in conn.execute("PRAGMA table_info(reportes_sombra)").fetchall()}
-        if "hora_reporte" not in s_cols:
-            conn.execute("ALTER TABLE reportes_sombra ADD COLUMN hora_reporte TEXT DEFAULT ''")
-        if "elevacion_solar" not in s_cols:
-            conn.execute("ALTER TABLE reportes_sombra ADD COLUMN elevacion_solar REAL DEFAULT 45.0")
 
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS votos_sombra_vecinos (
                 arista_id TEXT NOT NULL,
                 email TEXT NOT NULL,
                 copa_base REAL NOT NULL,
-                actualizado_ms INTEGER NOT NULL,
+                actualizado_ms {bigint_type} NOT NULL,
                 PRIMARY KEY (arista_id, email)
             )
             """
         )
 
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS reportes_clima (
                 comercio_id TEXT PRIMARY KEY,
                 estado TEXT NOT NULL,
                 autor TEXT NOT NULL,
-                actualizado_ms INTEGER NOT NULL
+                actualizado_ms {bigint_type} NOT NULL
             )
             """
         )
-        conn.execute(
-            """
+
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS anegamientos_activos (
                 arista_id TEXT PRIMARY KEY,
                 direccion TEXT NOT NULL,
@@ -363,27 +412,25 @@ def init_db() -> None:
                 lon REAL NOT NULL,
                 coords_json TEXT NOT NULL,
                 autor TEXT NOT NULL,
-                expira_ms INTEGER NOT NULL
+                expira_ms {bigint_type} NOT NULL
             )
             """
         )
-        conn.execute(
-            """
+
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS anegamientos_historial (
                 arista_id TEXT PRIMARY KEY,
                 conteo INTEGER NOT NULL DEFAULT 1,
-                ultimo_evento_ms INTEGER DEFAULT 0
+                ultimo_evento_ms {bigint_type} DEFAULT 0
             )
             """
         )
-        h_cols = {row[1] for row in conn.execute("PRAGMA table_info(anegamientos_historial)").fetchall()}
-        if "ultimo_evento_ms" not in h_cols:
-            conn.execute("ALTER TABLE anegamientos_historial ADD COLUMN ultimo_evento_ms INTEGER DEFAULT 0")
 
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS logs_reportes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_auto},
                 tipo TEXT NOT NULL,
                 objetivo_id TEXT NOT NULL,
                 nombre_lugar TEXT NOT NULL,
@@ -391,40 +438,28 @@ def init_db() -> None:
                 usuario TEXT NOT NULL,
                 email TEXT NOT NULL,
                 fecha_hora_ar TEXT NOT NULL,
-                timestamp_ms INTEGER NOT NULL
+                timestamp_ms {bigint_type} NOT NULL
             )
             """
         )
 
-        conn.execute(
-            """
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS feedback_vecinos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_auto},
                 categoria TEXT NOT NULL,
                 mensaje TEXT NOT NULL,
                 usuario TEXT NOT NULL,
                 email TEXT NOT NULL,
                 fecha_hora_ar TEXT NOT NULL,
-                timestamp_ms INTEGER NOT NULL
+                timestamp_ms {bigint_type} NOT NULL
             )
             """
         )
-        conn.commit()
-
-
-@contextmanager
-def get_db():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def registrar_log_reporte(
-    conn: sqlite3.Connection,
+    db: DBAdapter,
     tipo: str,
     objetivo_id: str,
     nombre_lugar: str,
@@ -433,7 +468,7 @@ def registrar_log_reporte(
     ahora_ms: int,
 ) -> None:
     fecha_ar = datetime.fromtimestamp(ahora_ms / 1000.0, TZ_AR).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
+    db.execute(
         """
         INSERT INTO logs_reportes (tipo, objetivo_id, nombre_lugar, valor_texto, usuario, email, fecha_hora_ar, timestamp_ms)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -508,8 +543,8 @@ def exigir_vecino_autenticado(authorization: Optional[str] = Header(default=None
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tu sesión venció o es inválida. Volvé a ingresar.",
         )
-    with get_db() as conn:
-        row = conn.execute(
+    with get_db() as db:
+        row = db.execute(
             "SELECT email, username, verificado FROM usuarios WHERE email = ?",
             (datos["email"],),
         ).fetchone()
@@ -672,7 +707,7 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.7.0",
+    version="1.8.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -713,13 +748,19 @@ def on_startup() -> None:
     init_db()
 
 
+def _val_count(row) -> int:
+    if isinstance(row, dict):
+        return int(next(iter(row.values())))
+    return int(row[0])
+
+
 @app.get("/api/health")
 @limiter.limit("30/minute")
 def health_check(request: Request):
-    with get_db() as conn:
-        total_usuarios = conn.execute("SELECT COUNT(*) FROM usuarios WHERE verificado = 1").fetchone()[0]
-        total_logs = conn.execute("SELECT COUNT(*) FROM logs_reportes").fetchone()[0]
-        total_feedback = conn.execute("SELECT COUNT(*) FROM feedback_vecinos").fetchone()[0]
+    with get_db() as db:
+        total_usuarios = _val_count(db.execute("SELECT COUNT(*) FROM usuarios WHERE verificado = 1").fetchone())
+        total_logs = _val_count(db.execute("SELECT COUNT(*) FROM logs_reportes").fetchone())
+        total_feedback = _val_count(db.execute("SELECT COUNT(*) FROM feedback_vecinos").fetchone())
 
     brevo_ok = bool(BREVO_API_KEY and BREVO_SENDER_EMAIL)
     smtp_ok = bool(SMTP_USER and SMTP_APP_PASSWORD)
@@ -731,6 +772,7 @@ def health_check(request: Request):
 
     return {
         "status": "ok",
+        "base_datos": "postgresql_persistente" if USE_POSTGRES else "sqlite_local",
         "aristas_cargadas": len(ARISTAS_VALIDAS),
         "comercios_cargados": len(COMERCIOS_VALIDOS),
         "correo_configurado": bool(brevo_ok or smtp_ok or RESEND_API_KEY),
@@ -751,16 +793,16 @@ def ver_logs_auditoria(
     if not ADMIN_KEY or not hmac.compare_digest(key.strip(), ADMIN_KEY):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acceso denegado.")
 
-    with get_db() as conn:
+    with get_db() as db:
         logs = [
             dict(r)
-            for r in conn.execute(
+            for r in db.execute(
                 "SELECT * FROM logs_reportes ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         ]
         feedback = [
             dict(r)
-            for r in conn.execute(
+            for r in db.execute(
                 "SELECT * FROM feedback_vecinos ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         ]
@@ -771,7 +813,7 @@ def ver_logs_auditoria(
                 "reportes_acumulados": r["conteo"],
                 "clasificacion": "Propensa a anegamientos (confirmada)" if r["conteo"] >= 3 else "En observacion",
             }
-            for r in conn.execute(
+            for r in db.execute(
                 "SELECT arista_id, conteo FROM anegamientos_historial ORDER BY conteo DESC LIMIT 50"
             ).fetchall()
         ]
@@ -792,8 +834,8 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
     otp_hash = hashear_otp(payload.email, codigo)
     otp_expira = ahora_ms + OTP_TTL_MS
 
-    with get_db() as conn:
-        existente_email = conn.execute(
+    with get_db() as db:
+        existente_email = db.execute(
             "SELECT email, verificado FROM usuarios WHERE email = ?",
             (payload.email,),
         ).fetchone()
@@ -803,7 +845,7 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
                 detail="Ese correo ya está registrado y verificado. Usá 'Iniciar sesión'.",
             )
 
-        existente_user = conn.execute(
+        existente_user = db.execute(
             "SELECT email FROM usuarios WHERE LOWER(username) = LOWER(?) AND email != ?",
             (payload.username, payload.email),
         ).fetchone()
@@ -817,7 +859,7 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 
         enviar_codigo_verificacion(payload.email, payload.username, codigo)
 
-        conn.execute(
+        db.execute(
             """
             INSERT INTO usuarios (email, username, password_hash, salt, verificado, otp_hash, otp_expira_ms, creado_ms)
             VALUES (?, ?, ?, ?, 0, ?, ?, ?)
@@ -844,8 +886,8 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 @limiter.limit("10/minute")
 def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
     ahora_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        row = conn.execute(
+    with get_db() as db:
+        row = db.execute(
             "SELECT email, username, verificado, otp_hash, otp_expira_ms FROM usuarios WHERE email = ?",
             (payload.email,),
         ).fetchone()
@@ -870,7 +912,7 @@ def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
             )
 
         usr = row["username"] or payload.email.split("@")[0]
-        conn.execute(
+        db.execute(
             "UPDATE usuarios SET verificado = 1, otp_hash = '', otp_expira_ms = 0 WHERE email = ?",
             (payload.email,),
         )
@@ -887,8 +929,8 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
     otp_hash = hashear_otp(payload.email, codigo)
     otp_expira = ahora_ms + OTP_TTL_MS
 
-    with get_db() as conn:
-        row = conn.execute(
+    with get_db() as db:
+        row = db.execute(
             "SELECT email, username, verificado FROM usuarios WHERE email = ?",
             (payload.email,),
         ).fetchone()
@@ -899,7 +941,7 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
 
         usr = row["username"] or payload.email.split("@")[0]
         enviar_codigo_verificacion(payload.email, usr, codigo)
-        conn.execute(
+        db.execute(
             "UPDATE usuarios SET otp_hash = ?, otp_expira_ms = ? WHERE email = ?",
             (otp_hash, otp_expira, payload.email),
         )
@@ -911,14 +953,14 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
 @limiter.limit("8/minute")
 def login_vecino(request: Request, payload: LoginVecinoIn):
     ident = payload.identificador.strip()
-    with get_db() as conn:
+    with get_db() as db:
         if "@" in ident:
-            row = conn.execute(
+            row = db.execute(
                 "SELECT email, username, password_hash, salt, verificado FROM usuarios WHERE email = ?",
                 (ident.lower(),),
             ).fetchone()
         else:
-            row = conn.execute(
+            row = db.execute(
                 "SELECT email, username, password_hash, salt, verificado FROM usuarios WHERE LOWER(username) = LOWER(?)",
                 (ident,),
             ).fetchone()
@@ -961,8 +1003,8 @@ def enviar_feedback_vecino(
         "comentario": "Comentario general",
     }
 
-    with get_db() as conn:
-        conn.execute(
+    with get_db() as db:
+        db.execute(
             """
             INSERT INTO feedback_vecinos (categoria, mensaje, usuario, email, fecha_hora_ar, timestamp_ms)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -977,7 +1019,7 @@ def enviar_feedback_vecino(
             ),
         )
         registrar_log_reporte(
-            conn,
+            db,
             f"FEEDBACK_{payload.categoria.upper()}",
             payload.categoria,
             etiquetas[payload.categoria],
@@ -1012,7 +1054,7 @@ def proxy_alerta_smn(request: Request):
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "SendaVerdeAmerica/1.7"},
+                headers={"User-Agent": "SendaVerdeAmerica/1.8"},
             )
             with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -1036,17 +1078,17 @@ def obtener_estado(request: Request):
     ahora_ms = int(time.time() * 1000)
     limite_limpieza = ahora_ms - (15 * 60 * 1000)
 
-    with get_db() as conn:
-        conn.execute("DELETE FROM anegamientos_activos WHERE expira_ms < ?", (limite_limpieza,))
+    with get_db() as db:
+        db.execute("DELETE FROM anegamientos_activos WHERE expira_ms < ?", (limite_limpieza,))
 
-        sombra_rows = conn.execute(
+        sombra_rows = db.execute(
             "SELECT arista_id, valor, hora_reporte, elevacion_solar FROM reportes_sombra"
         ).fetchall()
-        clima_rows = conn.execute("SELECT comercio_id, estado FROM reportes_clima").fetchall()
-        agua_rows = conn.execute(
+        clima_rows = db.execute("SELECT comercio_id, estado FROM reportes_clima").fetchall()
+        agua_rows = db.execute(
             "SELECT arista_id, direccion, lat, lon, coords_json, expira_ms FROM anegamientos_activos"
         ).fetchall()
-        hist_rows = conn.execute("SELECT arista_id, conteo FROM anegamientos_historial").fetchall()
+        hist_rows = db.execute("SELECT arista_id, conteo FROM anegamientos_historial").fetchall()
 
     reportes_vecinos = {r["arista_id"]: r["valor"] for r in sombra_rows}
     reportes_sombra_meta = {
@@ -1099,8 +1141,8 @@ def reportar_agua(
     info_oficial = ARISTAS_VALIDAS.get(payload.arista_id)
     coords_seguras = info_oficial["c"] if info_oficial and info_oficial["c"] else (payload.coords_arista or [])
 
-    with get_db() as conn:
-        conn.execute(
+    with get_db() as db:
+        db.execute(
             """
             INSERT INTO anegamientos_activos (arista_id, direccion, lat, lon, coords_json, autor, expira_ms)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1123,24 +1165,24 @@ def reportar_agua(
             ),
         )
 
-        hist_row = conn.execute(
+        hist_row = db.execute(
             "SELECT conteo, ultimo_evento_ms FROM anegamientos_historial WHERE arista_id = ?",
             (payload.arista_id,),
         ).fetchone()
 
         if not hist_row:
-            conn.execute(
+            db.execute(
                 "INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms) VALUES (?, 1, ?)",
                 (payload.arista_id, ahora_ms),
             )
         elif (ahora_ms - int(hist_row["ultimo_evento_ms"] or 0)) >= VENTANA_DEDUP_HISTORIAL_MS:
-            conn.execute(
+            db.execute(
                 "UPDATE anegamientos_historial SET conteo = conteo + 1, ultimo_evento_ms = ? WHERE arista_id = ?",
                 (ahora_ms, payload.arista_id),
             )
 
         registrar_log_reporte(
-            conn,
+            db,
             "ANEGAMIENTO_NUEVO",
             payload.arista_id,
             payload.direccion,
@@ -1164,21 +1206,21 @@ def confirmar_anegamiento(
 
     ahora_ms = int(time.time() * 1000)
     nuevo_expira = ahora_ms + DURACION_ANEGAMIENTO_MS
-    with get_db() as conn:
-        row_act = conn.execute(
+    with get_db() as db:
+        row_act = db.execute(
             "SELECT direccion, autor FROM anegamientos_activos WHERE arista_id = ?",
             (arista_id,),
         ).fetchone()
         if not row_act:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte no encontrado")
 
-        conn.execute(
+        db.execute(
             "UPDATE anegamientos_activos SET expira_ms = ?, autor = ? WHERE arista_id = ?",
             (nuevo_expira, usuario["username"], arista_id),
         )
 
         if row_act["autor"] != usuario["username"]:
-            conn.execute(
+            db.execute(
                 """
                 INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms)
                 VALUES (?, 1, ?)
@@ -1188,7 +1230,7 @@ def confirmar_anegamiento(
             )
 
         registrar_log_reporte(
-            conn,
+            db,
             "ANEGAMIENTO_CONFIRMADO",
             arista_id,
             row_act["direccion"],
@@ -1210,15 +1252,15 @@ def marcar_bajo_agua(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
 
     ahora_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        row_act = conn.execute(
+    with get_db() as db:
+        row_act = db.execute(
             "SELECT direccion FROM anegamientos_activos WHERE arista_id = ?",
             (arista_id,),
         ).fetchone()
         nombre_calle = row_act["direccion"] if row_act else ARISTAS_VALIDAS.get(arista_id, {}).get("n", arista_id)
-        conn.execute("DELETE FROM anegamientos_activos WHERE arista_id = ?", (arista_id,))
+        db.execute("DELETE FROM anegamientos_activos WHERE arista_id = ?", (arista_id,))
         registrar_log_reporte(
-            conn,
+            db,
             "ANEGAMIENTO_BAJO",
             arista_id,
             nombre_calle,
@@ -1237,8 +1279,8 @@ def reportar_clima(
     usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     ahora_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        conn.execute(
+    with get_db() as db:
+        db.execute(
             """
             INSERT INTO reportes_clima (comercio_id, estado, autor, actualizado_ms)
             VALUES (?, ?, ?, ?)
@@ -1250,7 +1292,7 @@ def reportar_clima(
             (payload.comercio_id, payload.estado, usuario["username"], ahora_ms),
         )
         registrar_log_reporte(
-            conn,
+            db,
             "CLIMA_COMERCIO",
             payload.comercio_id,
             payload.comercio_id,
@@ -1281,8 +1323,8 @@ def reportar_sombra(
         payload.valor, azimut_calle, dt_local
     )
 
-    with get_db() as conn:
-        conn.execute(
+    with get_db() as db:
+        db.execute(
             """
             INSERT INTO votos_sombra_vecinos (arista_id, email, copa_base, actualizado_ms)
             VALUES (?, ?, ?, ?)
@@ -1293,7 +1335,7 @@ def reportar_sombra(
             (payload.arista_id, usuario["email"], copa_vecino, ahora_ms),
         )
 
-        votos = conn.execute(
+        votos = db.execute(
             "SELECT copa_base FROM votos_sombra_vecinos WHERE arista_id = ?",
             (payload.arista_id,),
         ).fetchall()
@@ -1302,7 +1344,7 @@ def reportar_sombra(
         suma_votos = sum(float(v["copa_base"]) for v in votos)
         copa_consenso = round((copa_satelital_base * 1.5 + suma_votos) / (1.5 + n_votos), 2)
 
-        conn.execute(
+        db.execute(
             """
             INSERT INTO reportes_sombra (arista_id, valor, autor, actualizado_ms, hora_reporte, elevacion_solar)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -1318,7 +1360,7 @@ def reportar_sombra(
 
         etiqueta_sombra = "Poca sombra / poda" if payload.valor < 0.4 else "Mucha sombra / arbolado"
         registrar_log_reporte(
-            conn,
+            db,
             "SOMBRA_CUADRA",
             payload.arista_id,
             nombre_calle,
