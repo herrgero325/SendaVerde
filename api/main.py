@@ -6,6 +6,7 @@ import math
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
 import ssl
 import time
@@ -13,11 +14,12 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -31,13 +33,17 @@ SECRET_FILE = DB_PATH.parent / ".jwt_secret"
 GRAFO_PATH = ROOT_DIR / "web" / "grafo_america.json"
 COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "SendaVerde América <onboarding@resend.dev>").strip()
+ADMIN_KEY = os.getenv("SENDAVERDE_ADMIN_KEY", "").strip()
 
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
 TOKEN_TTL_SEC = 30 * 24 * 3600  # 30 días
 OTP_TTL_MS = 15 * 60 * 1000     # 15 minutos
 DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
+VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000  # 6 horas por usuario/cuadra
 BOUNDS_AMERICA = {
     "min_lat": -35.53,
     "max_lat": -35.45,
@@ -85,16 +91,10 @@ def hashear_otp(email: str, codigo: str) -> str:
     return hmac.new(SECRET_KEY, msg, hashlib.sha256).hexdigest()
 
 
-def enviar_codigo_verificacion_resend(email_destino: str, username: str, codigo: str) -> None:
-    if not RESEND_API_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="El servicio de correo aún no tiene configurada la variable RESEND_API_KEY en el servidor.",
-        )
-
-    html_body = f"""
+def construir_html_otp(username: str, codigo: str) -> str:
+    return f"""
     <div style="font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:0 auto;padding:20px;background:#0f172a;color:#f8fafc;border-radius:14px;">
-      <h2 style="margin:0 0 8px;color:#34d399;">🌿 SendaVerde · América</h2>
+      <h2 style="margin:0 0 8px;color:#34d399;">SendaVerde · América</h2>
       <p style="margin:0 0 14px;color:#cbd5e1;font-size:14px;">
         Hola <strong>{username}</strong>, usá este código para verificar tu cuenta de vecino y habilitar tus reportes en el mapa:
       </p>
@@ -107,41 +107,81 @@ def enviar_codigo_verificacion_resend(email_destino: str, username: str, codigo:
     </div>
     """
 
-    payload = json.dumps(
-        {
-            "from": RESEND_FROM_EMAIL,
-            "to": [email_destino],
-            "subject": f"{codigo} es tu código de verificación · SendaVerde América",
-            "html": html_body,
-        }
-    ).encode("utf-8")
 
-    req = urllib.request.Request(
-        "https://api.resend.com/emails",
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {RESEND_API_KEY}",
-            "Content-Type": "application/json",
-            "User-Agent": "SendaVerdeAmerica/1.4",
-        },
+def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -> None:
+    html_body = construir_html_otp(username, codigo)
+    asunto = f"{codigo} es tu código de verificación · SendaVerde América"
+
+    # Prioridad 1: Gmail SMTP gratuito (sin límite de destinatarios externos)
+    if SMTP_USER and SMTP_APP_PASSWORD:
+        msg = EmailMessage()
+        msg["Subject"] = asunto
+        msg["From"] = f"SendaVerde América <{SMTP_USER}>"
+        msg["To"] = email_destino
+        msg.set_content(
+            f"Hola {username}, tu código de verificación de SendaVerde América es: {codigo}. Vence en 15 minutos."
+        )
+        msg.add_alternative(html_body, subtype="html")
+
+        try:
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12, context=ctx) as server:
+                server.login(SMTP_USER, SMTP_APP_PASSWORD)
+                server.send_message(msg)
+            return
+        except smtplib.SMTPAuthenticationError as e:
+            raise HTTPException(
+                status_code=502,
+                detail="Error de autenticación con Gmail SMTP. Revisá SMTP_USER y SMTP_APP_PASSWORD en Render.",
+            ) from e
+        except Exception as e:
+            raise HTTPException(
+                status_code=502,
+                detail="No se pudo enviar el correo vía Gmail SMTP. Intentá de nuevo en unos segundos.",
+            ) from e
+
+    # Prioridad 2: Resend API (si se configura un dominio propio verificado)
+    if RESEND_API_KEY:
+        payload = json.dumps(
+            {
+                "from": RESEND_FROM_EMAIL,
+                "to": [email_destino],
+                "subject": asunto,
+                "html": html_body,
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=payload,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {RESEND_API_KEY}",
+                "Content-Type": "application/json",
+                "User-Agent": "SendaVerdeAmerica/1.6",
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status not in (200, 201):
+                    raise HTTPException(status_code=502, detail="No se pudo enviar el correo de verificación.")
+            return
+        except urllib.error.HTTPError as e:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Error al enviar el código por correo ({e.code}). Revisá el remitente configurado.",
+            ) from e
+        except Exception as e:
+            raise HTTPException(
+                status_code=502,
+                detail="Error de red al conectar con el proveedor de correo.",
+            ) from e
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="El servidor aún no tiene configurado SMTP_USER / SMTP_APP_PASSWORD.",
     )
-
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status not in (200, 201):
-                raise HTTPException(status_code=502, detail="No se pudo enviar el correo de verificación.")
-    except urllib.error.HTTPError as e:
-        detalle = e.read().decode("utf-8", errors="ignore")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Error al enviar el código por correo ({e.code}). Revisá el remitente en Resend.",
-        ) from e
-    except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail="Error de red al conectar con el proveedor de correo.",
-        ) from e
 
 
 def crear_token_vecino(email: str, username: str) -> str:
@@ -250,6 +290,18 @@ def init_db() -> None:
 
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS votos_sombra_vecinos (
+                arista_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                copa_base REAL NOT NULL,
+                actualizado_ms INTEGER NOT NULL,
+                PRIMARY KEY (arista_id, email)
+            )
+            """
+        )
+
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS reportes_clima (
                 comercio_id TEXT PRIMARY KEY,
                 estado TEXT NOT NULL,
@@ -275,7 +327,27 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS anegamientos_historial (
                 arista_id TEXT PRIMARY KEY,
-                conteo INTEGER NOT NULL DEFAULT 1
+                conteo INTEGER NOT NULL DEFAULT 1,
+                ultimo_evento_ms INTEGER DEFAULT 0
+            )
+            """
+        )
+        h_cols = {row[1] for row in conn.execute("PRAGMA table_info(anegamientos_historial)").fetchall()}
+        if "ultimo_evento_ms" not in h_cols:
+            conn.execute("ALTER TABLE anegamientos_historial ADD COLUMN ultimo_evento_ms INTEGER DEFAULT 0")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS logs_reportes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tipo TEXT NOT NULL,
+                objetivo_id TEXT NOT NULL,
+                nombre_lugar TEXT NOT NULL,
+                valor_texto TEXT NOT NULL,
+                usuario TEXT NOT NULL,
+                email TEXT NOT NULL,
+                fecha_hora_ar TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL
             )
             """
         )
@@ -291,6 +363,34 @@ def get_db():
         conn.commit()
     finally:
         conn.close()
+
+
+def registrar_log_reporte(
+    conn: sqlite3.Connection,
+    tipo: str,
+    objetivo_id: str,
+    nombre_lugar: str,
+    valor_texto: str,
+    usuario: dict,
+    ahora_ms: int,
+) -> None:
+    fecha_ar = datetime.fromtimestamp(ahora_ms / 1000.0, TZ_AR).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        """
+        INSERT INTO logs_reportes (tipo, objetivo_id, nombre_lugar, valor_texto, usuario, email, fecha_hora_ar, timestamp_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            tipo,
+            objetivo_id,
+            limpiar_texto(nombre_lugar, 100),
+            limpiar_texto(valor_texto, 120),
+            usuario["username"],
+            usuario["email"],
+            fecha_ar,
+            ahora_ms,
+        ),
+    )
 
 
 def limpiar_texto(valor: str, max_len: int = 80) -> str:
@@ -310,7 +410,7 @@ def calcular_geometria_solar_america(dt_local: datetime) -> tuple[float, float]:
 
     sin_elev = (
         math.sin(lat_rad) * math.sin(dec_rad)
-        + math.cos(lat_rad) * math.cos(dec_rad) * math.cos(ha_rad)
+        + math.cos(lat_rad) * Math.cos(dec_rad) * Math.cos(ha_rad)
     )
     sin_elev = max(-1.0, min(1.0, sin_elev))
     elevacion = max(0.0, math.degrees(math.asin(sin_elev)))
@@ -501,7 +601,7 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.4.0",
+    version="1.6.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -545,11 +645,53 @@ def on_startup() -> None:
 @app.get("/api/health")
 @limiter.limit("30/minute")
 def health_check(request: Request):
+    with get_db() as conn:
+        total_usuarios = conn.execute("SELECT COUNT(*) FROM usuarios WHERE verificado = 1").fetchone()[0]
+        total_logs = conn.execute("SELECT COUNT(*) FROM logs_reportes").fetchone()[0]
     return {
         "status": "ok",
         "aristas_cargadas": len(ARISTAS_VALIDAS),
         "comercios_cargados": len(COMERCIOS_VALIDOS),
-        "resend_configurado": bool(RESEND_API_KEY),
+        "correo_configurado": bool((SMTP_USER and SMTP_APP_PASSWORD) or RESEND_API_KEY),
+        "proveedor_correo": "gmail_smtp" if (SMTP_USER and SMTP_APP_PASSWORD) else ("resend" if RESEND_API_KEY else "ninguno"),
+        "vecinos_verificados": total_usuarios,
+        "reportes_auditados": total_logs,
+    }
+
+
+@app.get("/api/admin/logs")
+@limiter.limit("15/minute")
+def ver_logs_auditoria(
+    request: Request,
+    key: str = Query(..., min_length=8),
+    limit: int = Query(100, ge=1, le=500),
+):
+    if not ADMIN_KEY or not hmac.compare_digest(key.strip(), ADMIN_KEY):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acceso denegado.")
+
+    with get_db() as conn:
+        logs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM logs_reportes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        ]
+        zonas_anegables = [
+            {
+                "arista_id": r["arista_id"],
+                "calle": ARISTAS_VALIDAS.get(r["arista_id"], {}).get("n", r["arista_id"]),
+                "reportes_acumulados": r["conteo"],
+                "clasificacion": "Propensa a anegamientos (confirmada)" if r["conteo"] >= 3 else "En observacion",
+            }
+            for r in conn.execute(
+                "SELECT arista_id, conteo FROM anegamientos_historial ORDER BY conteo DESC LIMIT 50"
+            ).fetchall()
+        ]
+
+    return {
+        "total_mostrados": len(logs),
+        "zonas_propensas_anegamiento": zonas_anegables,
+        "historial_cronologico": logs,
     }
 
 
@@ -584,8 +726,7 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 
         pwd_hash, salt_hex = hashear_password(payload.password)
 
-        # Enviar código antes de confirmar registro definitivo
-        enviar_codigo_verificacion_resend(payload.email, payload.username, codigo)
+        enviar_codigo_verificacion(payload.email, payload.username, codigo)
 
         conn.execute(
             """
@@ -668,7 +809,7 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La cuenta ya está verificada.")
 
         usr = row["username"] or payload.email.split("@")[0]
-        enviar_codigo_verificacion_resend(payload.email, usr, codigo)
+        enviar_codigo_verificacion(payload.email, usr, codigo)
         conn.execute(
             "UPDATE usuarios SET otp_hash = ?, otp_expira_ms = ? WHERE email = ?",
             (otp_hash, otp_expira, payload.email),
@@ -739,7 +880,7 @@ def proxy_alerta_smn(request: Request):
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "SendaVerdeAmerica/1.4"},
+                headers={"User-Agent": "SendaVerdeAmerica/1.6"},
             )
             with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -849,13 +990,31 @@ def reportar_agua(
                 expira_ms,
             ),
         )
-        conn.execute(
-            """
-            INSERT INTO anegamientos_historial (arista_id, conteo)
-            VALUES (?, 1)
-            ON CONFLICT(arista_id) DO UPDATE SET conteo = conteo + 1
-            """,
+
+        hist_row = conn.execute(
+            "SELECT conteo, ultimo_evento_ms FROM anegamientos_historial WHERE arista_id = ?",
             (payload.arista_id,),
+        ).fetchone()
+
+        if not hist_row:
+            conn.execute(
+                "INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms) VALUES (?, 1, ?)",
+                (payload.arista_id, ahora_ms),
+            )
+        elif (ahora_ms - int(hist_row["ultimo_evento_ms"] or 0)) >= VENTANA_DEDUP_HISTORIAL_MS:
+            conn.execute(
+                "UPDATE anegamientos_historial SET conteo = conteo + 1, ultimo_evento_ms = ? WHERE arista_id = ?",
+                (ahora_ms, payload.arista_id),
+            )
+
+        registrar_log_reporte(
+            conn,
+            "ANEGAMIENTO_NUEVO",
+            payload.arista_id,
+            payload.direccion,
+            f"Calle anegada reportada ({payload.lat}, {payload.lon})",
+            usuario,
+            ahora_ms,
         )
 
     return {"ok": True, "expira": expira_ms}
@@ -871,21 +1030,39 @@ def confirmar_anegamiento(
     if not ID_REGEX.match(arista_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
 
-    nuevo_expira = int(time.time() * 1000) + DURACION_ANEGAMIENTO_MS
+    ahora_ms = int(time.time() * 1000)
+    nuevo_expira = ahora_ms + DURACION_ANEGAMIENTO_MS
     with get_db() as conn:
-        cur = conn.execute(
+        row_act = conn.execute(
+            "SELECT direccion, autor FROM anegamientos_activos WHERE arista_id = ?",
+            (arista_id,),
+        ).fetchone()
+        if not row_act:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte no encontrado")
+
+        conn.execute(
             "UPDATE anegamientos_activos SET expira_ms = ?, autor = ? WHERE arista_id = ?",
             (nuevo_expira, usuario["username"], arista_id),
         )
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte no encontrado")
-        conn.execute(
-            """
-            INSERT INTO anegamientos_historial (arista_id, conteo)
-            VALUES (?, 1)
-            ON CONFLICT(arista_id) DO UPDATE SET conteo = conteo + 1
-            """,
-            (arista_id,),
+
+        if row_act["autor"] != usuario["username"]:
+            conn.execute(
+                """
+                INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms)
+                VALUES (?, 1, ?)
+                ON CONFLICT(arista_id) DO UPDATE SET conteo = conteo + 1
+                """,
+                (arista_id, ahora_ms),
+            )
+
+        registrar_log_reporte(
+            conn,
+            "ANEGAMIENTO_CONFIRMADO",
+            arista_id,
+            row_act["direccion"],
+            "Reconfirmado (+30 min)",
+            usuario,
+            ahora_ms,
         )
     return {"ok": True, "expira": nuevo_expira}
 
@@ -900,8 +1077,23 @@ def marcar_bajo_agua(
     if not ID_REGEX.match(arista_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
 
+    ahora_ms = int(time.time() * 1000)
     with get_db() as conn:
+        row_act = conn.execute(
+            "SELECT direccion FROM anegamientos_activos WHERE arista_id = ?",
+            (arista_id,),
+        ).fetchone()
+        nombre_calle = row_act["direccion"] if row_act else ARISTAS_VALIDAS.get(arista_id, {}).get("n", arista_id)
         conn.execute("DELETE FROM anegamientos_activos WHERE arista_id = ?", (arista_id,))
+        registrar_log_reporte(
+            conn,
+            "ANEGAMIENTO_BAJO",
+            arista_id,
+            nombre_calle,
+            "Agua drenada / calle despejada",
+            usuario,
+            ahora_ms,
+        )
     return {"ok": True}
 
 
@@ -925,6 +1117,15 @@ def reportar_clima(
             """,
             (payload.comercio_id, payload.estado, usuario["username"], ahora_ms),
         )
+        registrar_log_reporte(
+            conn,
+            "CLIMA_COMERCIO",
+            payload.comercio_id,
+            payload.comercio_id,
+            f"Climatizado: {payload.estado}",
+            usuario,
+            ahora_ms,
+        )
     return {"ok": True}
 
 
@@ -941,12 +1142,34 @@ def reportar_sombra(
 
     info_arista = ARISTAS_VALIDAS.get(payload.arista_id, {})
     azimut_calle = float(info_arista.get("az", 0.0))
+    copa_satelital_base = float(info_arista.get("s", 0.5))
+    nombre_calle = info_arista.get("n", payload.arista_id)
 
-    copa_ajustada, elevacion_actual = despejar_densidad_copa_base(
+    copa_vecino, elevacion_actual = despejar_densidad_copa_base(
         payload.valor, azimut_calle, dt_local
     )
 
     with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO votos_sombra_vecinos (arista_id, email, copa_base, actualizado_ms)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(arista_id, email) DO UPDATE SET
+                copa_base = excluded.copa_base,
+                actualizado_ms = excluded.actualizado_ms
+            """,
+            (payload.arista_id, usuario["email"], copa_vecino, ahora_ms),
+        )
+
+        votos = conn.execute(
+            "SELECT copa_base FROM votos_sombra_vecinos WHERE arista_id = ?",
+            (payload.arista_id,),
+        ).fetchall()
+
+        n_votos = len(votos)
+        suma_votos = sum(float(v["copa_base"]) for v in votos)
+        copa_consenso = round((copa_satelital_base * 1.5 + suma_votos) / (1.5 + n_votos), 2)
+
         conn.execute(
             """
             INSERT INTO reportes_sombra (arista_id, valor, autor, actualizado_ms, hora_reporte, elevacion_solar)
@@ -958,11 +1181,23 @@ def reportar_sombra(
                 hora_reporte = excluded.hora_reporte,
                 elevacion_solar = excluded.elevacion_solar
             """,
-            (payload.arista_id, copa_ajustada, usuario["username"], ahora_ms, hora_str, elevacion_actual),
+            (payload.arista_id, copa_consenso, usuario["username"], ahora_ms, hora_str, elevacion_actual),
         )
+
+        etiqueta_sombra = "Poca sombra / poda" if payload.valor < 0.4 else "Mucha sombra / arbolado"
+        registrar_log_reporte(
+            conn,
+            "SOMBRA_CUADRA",
+            payload.arista_id,
+            nombre_calle,
+            f"{etiqueta_sombra} (voto={copa_vecino}, consenso={copa_consenso}, n={n_votos})",
+            usuario,
+            ahora_ms,
+        )
+
     return {
         "ok": True,
-        "copa_base": copa_ajustada,
+        "copa_base": copa_consenso,
         "hora_reporte": hora_str,
         "elevacion_solar": elevacion_actual,
     }
