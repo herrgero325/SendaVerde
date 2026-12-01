@@ -35,10 +35,17 @@ let esDiaMeteorologico = 1;
 let alertaSMNActiva = { nivel: "ninguna", texto: "Sin alerta registrada" };
 let estadoSolar = { elevacion: 45, azimut: 0, esDeNocheReal: false, modoEfectivoNoche: false, texto: "" };
 
+// Sesión autenticada con token Bearer real
 let usuarioVecino = JSON.parse(localStorage.getItem("sendaverde_usuario") || "null");
+if (usuarioVecino && !usuarioVecino.token) {
+  usuarioVecino = null;
+  localStorage.removeItem("sendaverde_usuario");
+}
+let modoAuthModal = "login"; // "login" | "register"
 let accionPendienteTrasLogin = null;
 
 let reportesVecinos = JSON.parse(localStorage.getItem("sendaverde_reportes") || "{}");
+let reportesSombraMeta = JSON.parse(localStorage.getItem("sendaverde_reportes_meta") || "{}");
 let reportesClimaComercios = JSON.parse(localStorage.getItem("sendaverde_clima_comercios") || "{}");
 let reportesAnegamientosActivos = JSON.parse(localStorage.getItem("sendaverde_agua_activos") || "[]");
 let historialAnegamientos = JSON.parse(localStorage.getItem("sendaverde_agua_historial") || "{}");
@@ -150,6 +157,25 @@ function mostrarToast(texto, duracionMs = 3600) {
   }, duracionMs);
 }
 
+async function fetchAutenticado(url, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {})
+  };
+  if (usuarioVecino && usuarioVecino.token) {
+    headers["Authorization"] = `Bearer ${usuarioVecino.token}`;
+  }
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401) {
+    usuarioVecino = null;
+    localStorage.removeItem("sendaverde_usuario");
+    actualizarUIUsuario();
+    abrirModalLogin();
+    throw new Error("Sesión vencida o no iniciada.");
+  }
+  return res;
+}
+
 function activarModoSeleccionMapa(modo) {
   seleccionandoEnMapa = modo;
   const banner = document.getElementById("banner-seleccion-mapa");
@@ -184,11 +210,13 @@ async function sincronizarDesdeServidor() {
     const data = await res.json();
 
     reportesVecinos = data.reportesVecinos || {};
+    reportesSombraMeta = data.reportesSombraMeta || {};
     reportesClimaComercios = data.reportesClimaComercios || {};
     reportesAnegamientosActivos = data.reportesAnegamientosActivos || [];
     historialAnegamientos = data.historialAnegamientos || {};
 
     localStorage.setItem("sendaverde_reportes", JSON.stringify(reportesVecinos));
+    localStorage.setItem("sendaverde_reportes_meta", JSON.stringify(reportesSombraMeta));
     localStorage.setItem("sendaverde_clima_comercios", JSON.stringify(reportesClimaComercios));
     localStorage.setItem("sendaverde_agua_activos", JSON.stringify(reportesAnegamientosActivos));
     localStorage.setItem("sendaverde_agua_historial", JSON.stringify(historialAnegamientos));
@@ -457,10 +485,10 @@ async function cargarNoticiasClimaticasArgentina() {
   `;
 }
 
-// --- AUTENTICACIÓN VECINO VERIFICADO (GMAIL) ---
+// --- AUTENTICACIÓN REAL CON USUARIO Y CONTRASEÑA ---
 function actualizarUIUsuario() {
   const btn = document.getElementById("btn-usuario-gmail");
-  if (usuarioVecino && usuarioVecino.email) {
+  if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
     const alias = usuarioVecino.email.split("@")[0];
     btn.textContent = `✅ ${alias}`;
     btn.classList.add("verificado");
@@ -471,7 +499,7 @@ function actualizarUIUsuario() {
 }
 
 function exigirVecinoVerificado(callback) {
-  if (usuarioVecino && usuarioVecino.email) {
+  if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
     callback();
     return;
   }
@@ -479,49 +507,110 @@ function exigirVecinoVerificado(callback) {
   abrirModalLogin();
 }
 
+window.cambiarModoAuth = function (nuevoModo) {
+  modoAuthModal = nuevoModo;
+  abrirModalLogin();
+};
+
 function abrirModalLogin() {
   const modal = document.getElementById("modal-login-gmail");
   const zona = document.getElementById("zona-estado-usuario");
   modal.classList.remove("oculto");
 
-  if (usuarioVecino && usuarioVecino.email) {
+  if (usuarioVecino && usuarioVecino.email && usuarioVecino.token) {
     zona.innerHTML = `
       <div style="background:rgba(16,185,129,0.16);border:1px solid #34d399;padding:10px;border-radius:12px;font-size:0.82rem;margin-bottom:8px;">
         ✅ Sesión activa como <strong>${escapeHTML(usuarioVecino.email)}</strong><br>
-        <span style="color:#94a3b8;font-size:0.74rem;">Tus reportes tienen sello de vecino verificado.</span>
+        <span style="color:#94a3b8;font-size:0.74rem;">Podés reportar sombra, poda, climatización y calles anegadas.</span>
       </div>
       <button class="btn-reporte" style="width:100%;" onclick="cerrarSesionVecino()">Cerrar sesión</button>
     `;
   } else {
+    const esRegistro = modoAuthModal === "register";
     zona.innerHTML = `
-      <div class="input-box" style="margin-bottom:8px;">
-        <input type="email" id="input-gmail-vecino" placeholder="tu.nombre@gmail.com" autocomplete="email" maxlength="100" />
+      <div class="sub-criterio" style="margin-bottom:10px;">
+        <button type="button" class="sub-btn ${!esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('login')">Iniciar sesión</button>
+        <button type="button" class="sub-btn ${esRegistro ? "activo" : ""}" onclick="cambiarModoAuth('register')">Crear cuenta</button>
       </div>
-      <button class="btn-google-signin" onclick="confirmarLoginGmail()">
-        <svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/><path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/></svg>
-        Continuar con Gmail
+      <div class="input-box" style="margin-bottom:8px;">
+        <input type="email" id="input-auth-email" placeholder="tu.correo@ejemplo.com" autocomplete="email" maxlength="100" />
+      </div>
+      <div class="input-box" style="margin-bottom:8px;">
+        <input type="password" id="input-auth-password" placeholder="Contraseña (mínimo 6 caracteres)" autocomplete="${esRegistro ? "new-password" : "current-password"}" maxlength="128" />
+      </div>
+      ${
+        esRegistro
+          ? `<div class="input-box" style="margin-bottom:8px;">
+               <input type="password" id="input-auth-password2" placeholder="Repetí tu contraseña" autocomplete="new-password" maxlength="128" />
+             </div>`
+          : ""
+      }
+      <button id="btn-submit-auth" class="btn-ir-aqui" style="margin-top:4px;" onclick="enviarFormularioAuth()">
+        ${esRegistro ? "📝 Registrarme y entrar" : "🔐 Iniciar sesión"}
       </button>
     `;
   }
 }
 
-window.confirmarLoginGmail = function () {
-  const email = (document.getElementById("input-gmail-vecino").value || "").trim().toLowerCase();
+window.enviarFormularioAuth = async function () {
+  const email = (document.getElementById("input-auth-email")?.value || "").trim().toLowerCase();
+  const password = document.getElementById("input-auth-password")?.value || "";
   const regexEmail = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+
   if (!regexEmail.test(email) || email.length > 100) {
-    mostrarToast("⚠️ Ingresá un correo Gmail válido para validar tu identidad.");
+    mostrarToast("⚠️ Ingresá un correo electrónico válido.");
     return;
   }
-  usuarioVecino = { email, fecha: Date.now() };
-  localStorage.setItem("sendaverde_usuario", JSON.stringify(usuarioVecino));
-  actualizarUIUsuario();
-  cerrarModalLogin();
-  mostrarToast(`✅ Sesión iniciada como ${email}`);
+  if (password.length < 6) {
+    mostrarToast("⚠️ La contraseña debe tener al menos 6 caracteres.");
+    return;
+  }
 
-  if (typeof accionPendienteTrasLogin === "function") {
-    const fn = accionPendienteTrasLogin;
-    accionPendienteTrasLogin = null;
-    fn();
+  if (modoAuthModal === "register") {
+    const password2 = document.getElementById("input-auth-password2")?.value || "";
+    if (password !== password2) {
+      mostrarToast("⚠️ Las contraseñas no coinciden.");
+      return;
+    }
+  }
+
+  const btn = document.getElementById("btn-submit-auth");
+  if (btn) btn.disabled = true;
+
+  try {
+    const endpoint = modoAuthModal === "register" ? "/api/auth/register" : "/api/auth/login";
+    const res = await fetch(`${API_BASE}${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password })
+    });
+    const data = await res.json();
+
+    if (!res.ok) {
+      mostrarToast("⚠️ " + (data.detail || "No se pudo completar el acceso."));
+      if (btn) btn.disabled = false;
+      return;
+    }
+
+    usuarioVecino = { email: data.email, token: data.token, fecha: Date.now() };
+    localStorage.setItem("sendaverde_usuario", JSON.stringify(usuarioVecino));
+    actualizarUIUsuario();
+    cerrarModalLogin();
+    mostrarToast(
+      modoAuthModal === "register"
+        ? `🎉 Cuenta creada. ¡Bienvenido/a, ${data.email}!`
+        : `✅ Sesión iniciada como ${data.email}`
+    );
+
+    if (typeof accionPendienteTrasLogin === "function") {
+      const fn = accionPendienteTrasLogin;
+      accionPendienteTrasLogin = null;
+      fn();
+    }
+  } catch (_) {
+    mostrarToast("⚠️ Error de conexión con el servidor.");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 };
 
@@ -727,9 +816,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=19"),
-      fetch("refugios.json?v=19"),
-      fetch("comercios.json?v=19").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=20"),
+      fetch("refugios.json?v=20"),
+      fetch("comercios.json?v=20").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -850,20 +939,26 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
 
     const dirFinal = (direccionTexto || arista.n).slice(0, 80);
     try {
-      await fetch(`${API_BASE}/api/reportes/agua`, {
+      const res = await fetchAutenticado(`${API_BASE}/api/reportes/agua`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           arista_id: arista.id,
           direccion: dirFinal,
           lat: coords[0],
           lon: coords[1],
-          coords_arista: arista.c,
-          autor: usuarioVecino.email
+          coords_arista: arista.c
         })
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        mostrarToast("⚠️ " + (err.detail || "No se pudo guardar el reporte."));
+        return;
+      }
       await sincronizarDesdeServidor();
-    } catch (_) {}
+    } catch (e) {
+      mostrarToast("⚠️ " + e.message);
+      return;
+    }
 
     mostrarAnegamientos = true;
     document.getElementById("toggle-anegamientos").checked = true;
@@ -910,13 +1005,14 @@ function verificarExpiracionAnegamientos() {
 window.confirmarSigueInundada = function (aristaId) {
   exigirVecinoVerificado(async () => {
     try {
-      await fetch(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/confirmar`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ autor: usuarioVecino.email })
+      const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/confirmar`, {
+        method: "POST"
       });
+      if (!res.ok) return;
       await sincronizarDesdeServidor();
-    } catch (_) {}
+    } catch (_) {
+      return;
+    }
     dibujarCapaAnegamientos();
     verificarExpiracionAnegamientos();
     mostrarToast("💧 Alerta extendida 30 minutos más.");
@@ -926,13 +1022,14 @@ window.confirmarSigueInundada = function (aristaId) {
 window.marcarYaBajoAgua = function (aristaId) {
   exigirVecinoVerificado(async () => {
     try {
-      await fetch(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/bajo`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ autor: usuarioVecino.email })
+      const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/bajo`, {
+        method: "POST"
       });
+      if (!res.ok) return;
       await sincronizarDesdeServidor();
-    } catch (_) {}
+    } catch (_) {
+      return;
+    }
     dibujarCapaAnegamientos();
     construirGrafoYCapas();
     verificarExpiracionAnegamientos();
@@ -1269,17 +1366,19 @@ function abrirDrawerLugar(lugar) {
 window.reportarClimaComercio = function (idComercio, estado) {
   exigirVecinoVerificado(async () => {
     try {
-      await fetch(`${API_BASE}/api/reportes/clima`, {
+      const res = await fetchAutenticado(`${API_BASE}/api/reportes/clima`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           comercio_id: idComercio,
-          estado,
-          autor: usuarioVecino.email
+          estado
         })
       });
+      if (!res.ok) return;
       await sincronizarDesdeServidor();
-    } catch (_) {}
+    } catch (e) {
+      mostrarToast("⚠️ " + e.message);
+      return;
+    }
 
     dibujarComercios();
     const c = comercios.find((item) => item.id === idComercio);
@@ -1316,6 +1415,12 @@ function abrirInspectorCuadra(arista, coords) {
   const nombreCalle = arista.n || "Calle de América";
   const idSeguro = escapeHTML(arista.id);
 
+  const metaSombra = reportesSombraMeta[arista.id];
+  const notaHoraReporte =
+    metaSombra && metaSombra.hora
+      ? `<div style="font-size:0.71rem;color:#94a3b8;margin-bottom:6px;">🕒 Último reporte vecinal a las <strong>${escapeHTML(metaSombra.hora)} hs</strong> (sol ${Math.round(metaSombra.elevacion)}° · copa ajustada ${Math.round(metaSombra.valor * 100)}%)</div>`
+      : "";
+
   if (marcadorInspeccion) map.removeLayer(marcadorInspeccion);
   marcadorInspeccion = L.circleMarker(coords, {
     radius: 8,
@@ -1332,10 +1437,11 @@ function abrirInspectorCuadra(arista, coords) {
       <span class="modal-titulo">📍 ${escapeHTML(nombreCalle)}${cotaInfo}</span>
       <button class="btn-close" onclick="cerrarInspector()">✕</button>
     </div>
+    ${notaHoraReporte}
     <div class="burbuja-metricas">
       <div class="metrica-box">
         <span class="metrica-valor">🌳 ${pctSombra}%</span>
-        <span class="metrica-label">Sombra árboles</span>
+        <span class="metrica-label">Sombra ahora</span>
       </div>
       <div class="metrica-box">
         <span class="metrica-valor">🌡️ ${tempEst}°C</span>
@@ -1406,25 +1512,34 @@ window.cerrarInspector = function () {
   }
 };
 
-window.reportarCuadra = function (idArista, nuevoValor) {
+window.reportarCuadra = function (idArista, valorPercibido) {
   exigirVecinoVerificado(async () => {
+    const horaCliente = new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" });
+    let infoAjuste = "";
     try {
-      await fetch(`${API_BASE}/api/reportes/sombra`, {
+      const res = await fetchAutenticado(`${API_BASE}/api/reportes/sombra`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           arista_id: idArista,
-          valor: nuevoValor,
-          autor: usuarioVecino.email
+          valor: valorPercibido,
+          hora_cliente: horaCliente
         })
       });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.hora_reporte) {
+        infoAjuste = ` (registrado a las ${data.hora_reporte} hs · copa ajustada ${Math.round(data.copa_base * 100)}%)`;
+      }
       await sincronizarDesdeServidor();
-    } catch (_) {}
+    } catch (e) {
+      mostrarToast("⚠️ " + e.message);
+      return;
+    }
 
     construirGrafoYCapas();
     cerrarInspector();
     if (origenObj && destinoObj) calcularYRutar(false);
-    mostrarToast("🌳 Aporte de arbolado guardado para todos los vecinos.");
+    mostrarToast(`🌳 Aporte guardado${infoAjuste}.`);
   });
 };
 
