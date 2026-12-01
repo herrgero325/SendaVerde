@@ -5,7 +5,36 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>SendaVerde · América</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=22" />
+  <link rel="stylesheet" href="style.css?v=23" />
+  <style>
+    #map {
+      position: fixed !important;
+      inset: 0 !important;
+      z-index: 1 !important;
+    }
+    .top-bar,
+    .floating-chips,
+    .widget-clima,
+    .brujula-container,
+    .cinta-salud,
+    .banner-agua,
+    .barra-paso-a-paso,
+    .banner-seleccion-mapa {
+      z-index: 1100 !important;
+    }
+    .bottom-dock {
+      z-index: 1150 !important;
+    }
+    .popover-capas,
+    .panel-noticias-clima,
+    .bottom-drawer {
+      z-index: 1200 !important;
+    }
+    .floating-modal,
+    .toast-mensaje {
+      z-index: 1300 !important;
+    }
+  </style>
 </head>
 <body>
   <div id="map"></div>
@@ -272,6 +301,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=22"></script>
+  <script src="app.js?v=23"></script>
 </body>
 </html>
