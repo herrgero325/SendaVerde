@@ -1,55 +1,86 @@
-import os
 import json
-import time
+import os
+import re
 import sqlite3
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException
+from typing import Literal, Optional
+
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "sendaverde.db"
-WEB_DIR = BASE_DIR.parent / "web"
+ROOT_DIR = BASE_DIR.parent
+DB_PATH = Path(os.getenv("SENDAVERDE_DB_PATH", str(BASE_DIR / "sendaverde.db")))
+GRAFO_PATH = ROOT_DIR / "web" / "grafo_america.json"
+COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 
 DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
+BOUNDS_AMERICA = {
+    "min_lat": -35.53,
+    "max_lat": -35.45,
+    "min_lon": -63.03,
+    "max_lon": -62.92,
+}
 
-app = FastAPI(title="SendaVerde API", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Cuando lo subas a sendaverde.belfiori.ar podés restringirlo a ese dominio
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+# Catálogos válidos cargados una sola vez en memoria
+ARISTAS_VALIDAS: dict[str, dict] = {}
+COMERCIOS_VALIDOS: set[str] = set()
 
 
-def init_db():
-    with get_db() as conn:
-        conn.executescript(
+def cargar_catalogos_urbanos() -> None:
+    if GRAFO_PATH.exists():
+        with open(GRAFO_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            for a in data.get("aristas", []):
+                aid = str(a.get("id", "")).strip()
+                if aid:
+                    ARISTAS_VALIDAS[aid] = {
+                        "n": str(a.get("n", "Calle de América"))[:80],
+                        "c": a.get("c", []),
+                    }
+
+    if COMERCIOS_PATH.exists():
+        with open(COMERCIOS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            for c in data:
+                cid = str(c.get("id", "")).strip()
+                if cid:
+                    COMERCIOS_VALIDOS.add(cid)
+
+
+def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS reportes_sombra (
                 arista_id TEXT PRIMARY KEY,
                 valor REAL NOT NULL,
                 autor TEXT NOT NULL,
                 actualizado_ms INTEGER NOT NULL
-            );
-
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS reportes_clima (
                 comercio_id TEXT PRIMARY KEY,
                 estado TEXT NOT NULL,
                 autor TEXT NOT NULL,
                 actualizado_ms INTEGER NOT NULL
-            );
-
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS anegamientos_activos (
                 arista_id TEXT PRIMARY KEY,
                 direccion TEXT NOT NULL,
@@ -58,142 +89,261 @@ def init_db():
                 coords_json TEXT NOT NULL,
                 autor TEXT NOT NULL,
                 expira_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS historial_anegamientos (
-                arista_id TEXT PRIMARY KEY,
-                veces INTEGER NOT NULL DEFAULT 0
-            );
+            )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS anegamientos_historial (
+                arista_id TEXT PRIMARY KEY,
+                conteo INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        conn.commit()
 
 
-@app.on_event("startup")
-def startup():
-    init_db()
+@contextmanager
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
 
-class ReporteSombraIn(BaseModel):
-    arista_id: str
-    valor: float
-    autor: str
+def limpiar_texto(valor: str, max_len: int = 80) -> str:
+    sin_tags = re.sub(r"<[^>]*>", "", valor or "")
+    limpio = re.sub(r"[\x00-\x1f\x7f]", "", sin_tags).strip()
+    return limpio[:max_len]
 
 
-class ReporteClimaIn(BaseModel):
-    comercio_id: str
-    estado: str  # "si" | "no"
-    autor: str
+EMAIL_REGEX = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
+ID_REGEX = re.compile(r"^[a-zA-Z0-9_.:-]{1,80}$")
 
 
 class ReporteAguaIn(BaseModel):
-    arista_id: str
-    direccion: str
+    arista_id: str = Field(..., min_length=1, max_length=80)
+    direccion: str = Field(..., min_length=1, max_length=80)
     lat: float
     lon: float
-    coords_arista: List[List[float]]
-    autor: str
+    coords_arista: Optional[list[list[float]]] = None
+    autor: str = Field(..., min_length=5, max_length=100)
+
+    @field_validator("arista_id")
+    @classmethod
+    def validar_arista(cls, v: str) -> str:
+        v = v.strip()
+        if not ID_REGEX.match(v):
+            raise ValueError("Identificador de cuadra inválido.")
+        if ARISTAS_VALIDAS and v not in ARISTAS_VALIDAS:
+            raise ValueError("La cuadra indicada no pertenece al grafo de América.")
+        return v
+
+    @field_validator("direccion")
+    @classmethod
+    def validar_direccion(cls, v: str) -> str:
+        limpio = limpiar_texto(v, 80)
+        if not limpio:
+            raise ValueError("Dirección vacía.")
+        return limpio
+
+    @field_validator("lat")
+    @classmethod
+    def validar_lat(cls, v: float) -> float:
+        if not (BOUNDS_AMERICA["min_lat"] <= v <= BOUNDS_AMERICA["max_lat"]):
+            raise ValueError("Latitud fuera del radio urbano de América.")
+        return round(v, 6)
+
+    @field_validator("lon")
+    @classmethod
+    def validar_lon(cls, v: float) -> float:
+        if not (BOUNDS_AMERICA["min_lon"] <= v <= BOUNDS_AMERICA["max_lon"]):
+            raise ValueError("Longitud fuera del radio urbano de América.")
+        return round(v, 6)
+
+    @field_validator("autor")
+    @classmethod
+    def validar_autor(cls, v: str) -> str:
+        email = v.strip().lower()
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("Correo de vecino inválido.")
+        return email
 
 
-class ValidarAguaIn(BaseModel):
-    autor: str
+class ReporteClimaIn(BaseModel):
+    comercio_id: str = Field(..., min_length=1, max_length=80)
+    estado: Literal["si", "no"]
+    autor: str = Field(..., min_length=5, max_length=100)
+
+    @field_validator("comercio_id")
+    @classmethod
+    def validar_comercio(cls, v: str) -> str:
+        v = v.strip()
+        if not ID_REGEX.match(v):
+            raise ValueError("Identificador de comercio inválido.")
+        if COMERCIOS_VALIDOS and v not in COMERCIOS_VALIDOS:
+            raise ValueError("Comercio no registrado en América.")
+        return v
+
+    @field_validator("autor")
+    @classmethod
+    def validar_autor(cls, v: str) -> str:
+        email = v.strip().lower()
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("Correo de vecino inválido.")
+        return email
 
 
-@app.get("/api/estado")
-def obtener_estado():
-    ahora_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        # Limpiar reportes que pasaron más de 15 min después de su expiración
-        conn.execute(
-            "DELETE FROM anegamientos_activos WHERE expira_ms + ? <= ?",
-            (15 * 60 * 1000, ahora_ms),
-        )
+class ReporteSombraIn(BaseModel):
+    arista_id: str = Field(..., min_length=1, max_length=80)
+    valor: float = Field(..., ge=0.05, le=1.0)
+    autor: str = Field(..., min_length=5, max_length=100)
 
-        sombra_rows = conn.execute("SELECT arista_id, valor FROM reportes_sombra").fetchall()
-        clima_rows = conn.execute("SELECT comercio_id, estado FROM reportes_clima").fetchall()
-        agua_rows = conn.execute("SELECT * FROM anegamientos_activos").fetchall()
-        hist_rows = conn.execute("SELECT arista_id, veces FROM historial_anegamientos").fetchall()
+    @field_validator("arista_id")
+    @classmethod
+    def validar_arista(cls, v: str) -> str:
+        v = v.strip()
+        if not ID_REGEX.match(v):
+            raise ValueError("Identificador de cuadra inválido.")
+        if ARISTAS_VALIDAS and v not in ARISTAS_VALIDAS:
+            raise ValueError("Cuadra no registrada en América.")
+        return v
 
-    reportes_vecinos = {r["arista_id"]: r["valor"] for r in sombra_rows}
-    reportes_clima_comercios = {r["comercio_id"]: r["estado"] for r in clima_rows}
-    historial_anegamientos = {r["arista_id"]: r["veces"] for r in hist_rows}
+    @field_validator("autor")
+    @classmethod
+    def validar_autor(cls, v: str) -> str:
+        email = v.strip().lower()
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("Correo de vecino inválido.")
+        return email
 
-    anegamientos_activos = [
-        {
-            "aristaId": r["arista_id"],
-            "direccion": r["direccion"],
-            "lat": r["lat"],
-            "lon": r["lon"],
-            "coordsArista": json.loads(r["coords_json"]),
-            "autor": r["autor"],
-            "expira": r["expira_ms"],
-        }
-        for r in agua_rows
-    ]
 
+class AccionVecinoIn(BaseModel):
+    autor: str = Field(..., min_length=5, max_length=100)
+
+    @field_validator("autor")
+    @classmethod
+    def validar_autor(cls, v: str) -> str:
+        email = v.strip().lower()
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("Correo de vecino inválido.")
+        return email
+
+
+limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+
+app = FastAPI(
+    title="SendaVerde América API",
+    version="1.2.0",
+    docs_url=None,
+    redoc_url=None,
+)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+ORIGENES_PERMITIDOS = [
+    "https://sendaverde.pages.dev",
+    "http://localhost:8000",
+    "http://localhost:8080",
+    "http://127.0.0.1:8000",
+    "http://127.0.0.1:8080",
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ORIGENES_PERMITIDOS,
+    allow_origin_regex=r"^https://[a-z0-9-]+\.sendaverde\.pages\.dev$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
+)
+
+
+@app.middleware("http")
+async def agregar_cabeceras_seguridad(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    cargar_catalogos_urbanos()
+    init_db()
+
+
+@app.get("/api/health")
+@limiter.limit("30/minute")
+def health_check(request: Request):
     return {
-        "reportesVecinos": reportes_vecinos,
-        "reportesClimaComercios": reportes_clima_comercios,
-        "reportesAnegamientosActivos": anegamientos_activos,
-        "historialAnegamientos": historial_anegamientos,
+        "status": "ok",
+        "aristas_cargadas": len(ARISTAS_VALIDAS),
+        "comercios_cargados": len(COMERCIOS_VALIDOS),
     }
 
 
-@app.post("/api/reportes/sombra")
-def guardar_sombra(data: ReporteSombraIn):
-    if not data.autor or "@" not in data.autor:
-        raise HTTPException(status_code=400, detail="Usuario Gmail requerido")
+@app.get("/api/estado")
+@limiter.limit("60/minute")
+def obtener_estado(request: Request):
     ahora_ms = int(time.time() * 1000)
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO reportes_sombra (arista_id, valor, autor, actualizado_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(arista_id) DO UPDATE SET
-                valor = excluded.valor,
-                autor = excluded.autor,
-                actualizado_ms = excluded.actualizado_ms
-            """,
-            (data.arista_id, data.valor, data.autor, ahora_ms),
-        )
-    return {"ok": True}
+    limite_limpieza = ahora_ms - (15 * 60 * 1000)
 
-
-@app.post("/api/reportes/clima")
-def guardar_clima_comercio(data: ReporteClimaIn):
-    if not data.autor or "@" not in data.autor:
-        raise HTTPException(status_code=400, detail="Usuario Gmail requerido")
-    ahora_ms = int(time.time() * 1000)
     with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO reportes_clima (comercio_id, estado, autor, actualizado_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(comercio_id) DO UPDATE SET
-                estado = excluded.estado,
-                autor = excluded.autor,
-                actualizado_ms = excluded.actualizado_ms
-            """,
-            (data.comercio_id, data.estado, data.autor, ahora_ms),
+        conn.execute("DELETE FROM anegamientos_activos WHERE expira_ms < ?", (limite_limpieza,))
+
+        sombra_rows = conn.execute("SELECT arista_id, valor FROM reportes_sombra").fetchall()
+        clima_rows = conn.execute("SELECT comercio_id, estado FROM reportes_clima").fetchall()
+        agua_rows = conn.execute(
+            "SELECT arista_id, direccion, lat, lon, coords_json, expira_ms FROM anegamientos_activos"
+        ).fetchall()
+        hist_rows = conn.execute("SELECT arista_id, conteo FROM anegamientos_historial").fetchall()
+
+    reportes_vecinos = {r["arista_id"]: r["valor"] for r in sombra_rows}
+    reportes_clima = {r["comercio_id"]: r["estado"] for r in clima_rows}
+    historial = {r["arista_id"]: r["conteo"] for r in hist_rows}
+
+    activos = []
+    for r in agua_rows:
+        try:
+            coords = json.loads(r["coords_json"])
+        except Exception:
+            coords = []
+        activos.append(
+            {
+                "aristaId": r["arista_id"],
+                "direccion": r["direccion"],
+                "lat": r["lat"],
+                "lon": r["lon"],
+                "coordsArista": coords,
+                "expira": r["expira_ms"],
+            }
         )
-    return {"ok": True}
+
+    return {
+        "reportesVecinos": reportes_vecinos,
+        "reportesClimaComercios": reportes_clima,
+        "reportesAnegamientosActivos": activos,
+        "historialAnegamientos": historial,
+    }
 
 
 @app.post("/api/reportes/agua")
-def reportar_anegamiento(data: ReporteAguaIn):
-    if not data.autor or "@" not in data.autor:
-        raise HTTPException(status_code=400, detail="Usuario Gmail requerido")
+@limiter.limit("6/minute")
+def reportar_agua(request: Request, payload: ReporteAguaIn):
     ahora_ms = int(time.time() * 1000)
     expira_ms = ahora_ms + DURACION_ANEGAMIENTO_MS
 
+    # Usar las coordenadas oficiales del grafo del servidor si están disponibles
+    info_oficial = ARISTAS_VALIDAS.get(payload.arista_id)
+    coords_seguras = info_oficial["c"] if info_oficial and info_oficial["c"] else (payload.coords_arista or [])
+
     with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO historial_anegamientos (arista_id, veces)
-            VALUES (?, 1)
-            ON CONFLICT(arista_id) DO UPDATE SET veces = veces + 1
-            """,
-            (data.arista_id,),
-        )
         conn.execute(
             """
             INSERT INTO anegamientos_activos (arista_id, direccion, lat, lon, coords_json, autor, expira_ms)
@@ -207,45 +357,96 @@ def reportar_anegamiento(data: ReporteAguaIn):
                 expira_ms = excluded.expira_ms
             """,
             (
-                data.arista_id,
-                data.direccion,
-                data.lat,
-                data.lon,
-                json.dumps(data.coords_arista),
-                data.autor,
+                payload.arista_id,
+                payload.direccion,
+                payload.lat,
+                payload.lon,
+                json.dumps(coords_seguras),
+                payload.autor,
                 expira_ms,
             ),
         )
+        conn.execute(
+            """
+            INSERT INTO anegamientos_historial (arista_id, conteo)
+            VALUES (?, 1)
+            ON CONFLICT(arista_id) DO UPDATE SET conteo = conteo + 1
+            """,
+            (payload.arista_id,),
+        )
+
     return {"ok": True, "expira": expira_ms}
 
 
 @app.post("/api/anegamientos/{arista_id}/confirmar")
-def confirmar_sigue_inundada(arista_id: str, data: ValidarAguaIn):
-    ahora_ms = int(time.time() * 1000)
-    expira_ms = ahora_ms + DURACION_ANEGAMIENTO_MS
+@limiter.limit("10/minute")
+def confirmar_anegamiento(request: Request, arista_id: str, payload: AccionVecinoIn):
+    if not ID_REGEX.match(arista_id):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
+
+    nuevo_expira = int(time.time() * 1000) + DURACION_ANEGAMIENTO_MS
     with get_db() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE anegamientos_activos SET expira_ms = ?, autor = ? WHERE arista_id = ?",
-            (expira_ms, data.autor, arista_id),
+            (nuevo_expira, payload.autor, arista_id),
         )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte no encontrado")
         conn.execute(
             """
-            INSERT INTO historial_anegamientos (arista_id, veces)
+            INSERT INTO anegamientos_historial (arista_id, conteo)
             VALUES (?, 1)
-            ON CONFLICT(arista_id) DO UPDATE SET veces = veces + 1
+            ON CONFLICT(arista_id) DO UPDATE SET conteo = conteo + 1
             """,
             (arista_id,),
         )
-    return {"ok": True, "expira": expira_ms}
+    return {"ok": True, "expira": nuevo_expira}
 
 
 @app.post("/api/anegamientos/{arista_id}/bajo")
-def marcar_ya_bajo_agua(arista_id: str, data: ValidarAguaIn):
+@limiter.limit("10/minute")
+def marcar_bajo_agua(request: Request, arista_id: str, payload: AccionVecinoIn):
+    if not ID_REGEX.match(arista_id):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
+
     with get_db() as conn:
         conn.execute("DELETE FROM anegamientos_activos WHERE arista_id = ?", (arista_id,))
     return {"ok": True}
 
 
-# Sirve el frontend automáticamente si existe la carpeta web/
-if WEB_DIR.exists():
-    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+@app.post("/api/reportes/clima")
+@limiter.limit("8/minute")
+def reportar_clima(request: Request, payload: ReporteClimaIn):
+    ahora_ms = int(time.time() * 1000)
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO reportes_clima (comercio_id, estado, autor, actualizado_ms)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(comercio_id) DO UPDATE SET
+                estado = excluded.estado,
+                autor = excluded.autor,
+                actualizado_ms = excluded.actualizado_ms
+            """,
+            (payload.comercio_id, payload.estado, payload.autor, ahora_ms),
+        )
+    return {"ok": True}
+
+
+@app.post("/api/reportes/sombra")
+@limiter.limit("8/minute")
+def reportar_sombra(request: Request, payload: ReporteSombraIn):
+    ahora_ms = int(time.time() * 1000)
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO reportes_sombra (arista_id, valor, autor, actualizado_ms)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(arista_id) DO UPDATE SET
+                valor = excluded.valor,
+                autor = excluded.autor,
+                actualizado_ms = excluded.actualizado_ms
+            """,
+            (payload.arista_id, round(payload.valor, 2), payload.autor, ahora_ms),
+        )
+    return {"ok": True}
