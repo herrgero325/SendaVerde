@@ -1,127 +1,73 @@
-const CACHE_STATIC = "sendaverde-static-v44";
-const CACHE_DYNAMIC = "sendaverde-dynamic-v44";
+const CACHE_NAME = 'sendaverde-v45';
 
-const ASSETS_ESENCIALES = [
-  "./",
-  "./index.html",
-  "./index.html?v=44",
-  "./style.css?v=44",
-  "./app.js?v=44",
-  "./grafo_america.json?v=44",
-  "./refugios.json?v=44",
-  "./comercios.json?v=44",
-  "./manifest.json",
-  "./escudo_rivadavia.jpg"
+const CORE_ASSETS = [
+  '/',
+  '/index.html',
+  '/comercios.json',
+  '/grafo_america.json'
 ];
 
-self.addEventListener("install", (event) => {
-  self.skipWaiting();
+self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_STATIC).then((cache) => cache.addAll(ASSETS_ESENCIALES))
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(CORE_ASSETS))
+      .then(() => self.skipWaiting())
   );
 });
 
-self.addEventListener("activate", (event) => {
+self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
+    caches.keys()
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE_STATIC && k !== CACHE_DYNAMIC)
-            .map((k) => caches.delete(k))
+            .filter((key) => key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
         )
       )
       .then(() => self.clients.claim())
   );
 });
 
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  if (req.method !== "GET") return;
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
 
-  const url = new URL(req.url);
+  if (request.method !== 'GET') {
+    return;
+  }
 
-  // 1. Endpoint /api/estado: red primero, respaldo de ultima respuesta cacheada si cae la conexion
-  if (url.pathname.endsWith("/api/estado")) {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res.ok) {
-            const clone = res.clone();
-            caches.open(CACHE_DYNAMIC).then((c) => c.put("./api-estado-ultimo.json", clone));
+  const url = new URL(request.url);
+
+  // Dejar pasar peticiones externas (ArcGIS, tiles, APIs, etc.) sin interceptar
+  // para que las evalúe directamente la política normal del documento (img-src / connect-src).
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  event.respondWith(
+    caches.match(request).then((cachedResponse) => {
+      if (cachedResponse) {
+        return cachedResponse;
+      }
+
+      return fetch(request)
+        .then((networkResponse) => {
+          if (
+            !networkResponse ||
+            networkResponse.status !== 200 ||
+            networkResponse.type !== 'basic'
+          ) {
+            return networkResponse;
           }
-          return res;
+
+          const responseToCache = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => {
+            cache.put(request, responseToCache);
+          });
+
+          return networkResponse;
         })
-        .catch(() =>
-          caches.match("./api-estado-ultimo.json").then(
-            (cached) =>
-              cached ||
-              new Response(
-                JSON.stringify({
-                  reportesVecinos: {},
-                  reportesSombraMeta: {},
-                  reportesClimaComercios: {},
-                  reportesAnegamientosActivos: [],
-                  historialAnegamientos: {}
-                }),
-                { headers: { "Content-Type": "application/json" } }
-              )
-          )
-        )
-    );
-    return;
-  }
-
-  // 2. Otros endpoints /api/: siempre red directa (auth, POSTs, alertas en vivo)
-  if (url.pathname.includes("/api/")) {
-    return;
-  }
-
-  // 3. Archivos locales de la app y JSONs del grafo: Cache-First + actualizacion en segundo plano
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(req, { ignoreSearch: false }).then((cached) => {
-        const fetchPromise = fetch(req)
-          .then((netRes) => {
-            if (netRes && netRes.ok) {
-              const copy = netRes.clone();
-              caches.open(CACHE_STATIC).then((c) => c.put(req, copy));
-            }
-            return netRes;
-          })
-          .catch(() => null);
-
-        if (cached) return cached;
-        return fetchPromise.then(
-          (netRes) =>
-            netRes ||
-            caches.match(req, { ignoreSearch: true }) ||
-            (req.mode === "navigate" ? caches.match("./index.html") : Response.error())
-        );
-      })
-    );
-    return;
-  }
-
-  // 4. Tiles satelitales / de transporte y assets externos (Leaflet CDN si aun no esta local)
-  if (
-    url.hostname.includes("arcgisonline.com") ||
-    url.hostname.includes("unpkg.com")
-  ) {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req)
-          .then((netRes) => {
-            if (netRes && (netRes.ok || netRes.type === "opaque")) {
-              const copy = netRes.clone();
-              caches.open(CACHE_DYNAMIC).then((c) => c.put(req, copy));
-            }
-            return netRes;
-          })
-          .catch(() => cached || Response.error());
-      })
-    );
-  }
+        .catch(() => caches.match('/index.html'));
+    })
+  );
 });
