@@ -31,10 +31,13 @@ let ultimaPosGpsRecalculo = null;
 let pasosRutaActivos = [];
 let listaPasosExpandida = false;
 
+// Clima real y lluvia acumulada (Open-Meteo)
 let tempAmbienteReal = 22.0;
 let termicaReal = 22.0;
 let weatherCodeReal = 0;
 let esDiaMeteorologico = 1;
+let precip1hMm = 0.0;
+let precip24hMm = 0.0;
 let alertaSMNActiva = { nivel: "ninguna", texto: "Sin alerta registrada" };
 let estadoSolar = { elevacion: 45, azimut: 0, esDeNocheReal: false, modoEfectivoNoche: false, texto: "" };
 
@@ -53,9 +56,18 @@ let reportesSombraMeta = JSON.parse(localStorage.getItem("sendaverde_reportes_me
 let reportesClimaComercios = JSON.parse(localStorage.getItem("sendaverde_clima_comercios") || "{}");
 let reportesAnegamientosActivos = JSON.parse(localStorage.getItem("sendaverde_agua_activos") || "[]");
 let historialAnegamientos = JSON.parse(localStorage.getItem("sendaverde_agua_historial") || "{}");
+let historialTormentasLocal = JSON.parse(localStorage.getItem("sendaverde_tormentas_log") || "[]");
 
 const DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000;
 const BOUNDS_AMERICA = { minLat: -35.53, maxLat: -35.45, minLon: -63.03, maxLon: -62.92 };
+const CACHE_OFFLINE_NAME = "sendaverde-offline-v44";
+
+const NIVELES_AGUA = {
+  cubre_cordon: "Cubre el cordon",
+  pasa_tobillo: "Pasa el tobillo",
+  no_cruza_pie: "No se cruza a pie",
+  no_pasa_auto: "No pasa un auto"
+};
 
 const API_BASE =
   window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
@@ -100,6 +112,45 @@ function dentroDeAmerica(lat, lon) {
     lat <= BOUNDS_AMERICA.maxLat &&
     lon >= BOUNDS_AMERICA.minLon &&
     lon <= BOUNDS_AMERICA.maxLon
+  );
+}
+
+function redondearA05(valor) {
+  return (Math.round(valor * 2) / 2).toFixed(1);
+}
+
+function formatearEdadReporte(ts) {
+  if (!ts || !Number.isFinite(Number(ts))) return "hace instantes";
+  const mins = Math.max(0, Math.round((Date.now() - Number(ts)) / 60000));
+  if (mins < 1) return "hace menos de 1 min";
+  if (mins < 60) return `hace ${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `hace ${hrs} h ${rem} min` : `hace ${hrs} h`;
+}
+
+function formatearRespaldoVecinos(reporte) {
+  const vecinosCount = Array.isArray(reporte?.confirmaciones_usuarios)
+    ? reporte.confirmaciones_usuarios.length
+    : Number(reporte?.respaldo_vecinos ?? reporte?.confirmaciones ?? 1);
+  if (vecinosCount >= 2) {
+    return `${vecinosCount} vecinos`;
+  }
+  return "sin confirmar";
+}
+
+function esSuperficieTierra(arista) {
+  const sup = normalizarTexto(arista?.surface || arista?.superficie || "");
+  if (!sup) return false;
+  return (
+    sup.includes("unpaved") ||
+    sup.includes("dirt") ||
+    sup.includes("gravel") ||
+    sup.includes("earth") ||
+    sup.includes("mud") ||
+    sup.includes("sand") ||
+    sup.includes("tierra") ||
+    sup.includes("ripio")
   );
 }
 
@@ -204,7 +255,7 @@ async function fetchAutenticado(url, options = {}) {
 }
 
 async function validarSesionGuardada() {
-  if (!usuarioVecino || !usuarioVecino.token) return;
+  if (!usuarioVecino || !usuarioVecino.token || !navigator.onLine) return;
   try {
     const res = await fetch(`${API_BASE}/api/auth/me`, {
       headers: { Authorization: `Bearer ${usuarioVecino.token}` }
@@ -274,11 +325,13 @@ async function sincronizarDesdeServidor() {
     localStorage.setItem("sendaverde_clima_comercios", JSON.stringify(reportesClimaComercios));
     localStorage.setItem("sendaverde_agua_activos", JSON.stringify(reportesAnegamientosActivos));
     localStorage.setItem("sendaverde_agua_historial", JSON.stringify(historialAnegamientos));
-  } catch (_) {}
+  } catch (_) {
+    // Mantiene el ultimo estado cacheado en localStorage si no hay red
+  }
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
-  await limpiarCacheViejo();
+  await prepararRespaldoOffline();
   if (localStorage.getItem("sendaverde_onboarding_done") === "1") {
     const ob = document.getElementById("banner-onboarding");
     if (ob) ob.classList.add("oculto");
@@ -312,14 +365,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   }, 5 * 60 * 1000);
 });
 
-async function limpiarCacheViejo() {
+async function prepararRespaldoOffline() {
   if ("serviceWorker" in navigator) {
-    const regs = await navigator.serviceWorker.getRegistrations();
-    for (const reg of regs) await reg.unregister();
+    try {
+      await navigator.serviceWorker.register("sw.js?v=44");
+    } catch (_) {}
   }
   if ("caches" in window) {
-    const keys = await caches.keys();
-    for (const k of keys) await caches.delete(k);
+    try {
+      const cache = await caches.open(CACHE_OFFLINE_NAME);
+      await cache.addAll([
+        "./",
+        "./index.html?v=44",
+        "./style.css?v=44",
+        "./app.js?v=44",
+        "./grafo_america.json?v=44",
+        "./refugios.json?v=44",
+        "./comercios.json?v=44"
+      ]);
+    } catch (_) {}
   }
 }
 
@@ -374,7 +438,7 @@ function actualizarBrujulaVisual() {
   }
 }
 
-// --- HELPERS DE RIESGO DEM ---
+// --- HELPERS DE RIESGO DEM (SIN FALSA PRECISION) ---
 function obtenerInfoDEMArista(arista) {
   const nivel = arista?.nivel_dem || null;
   const riesgoRaw =
@@ -387,17 +451,78 @@ function obtenerInfoDEMArista(arista) {
   const sinDato = nivel === "sin_dato" || riesgoRaw === null || !Number.isFinite(riesgoRaw);
   const valor = sinDato ? 0 : Math.max(0, Math.min(1, riesgoRaw));
 
-  let etiqueta = "Normal";
-  if (sinDato) etiqueta = "Sin dato DEM";
-  else if (nivel === "zona_baja_orientativa" || valor >= 0.75) etiqueta = "Zona baja (orientativa)";
-  else if (nivel === "zona_baja_moderada" || valor >= 0.5) etiqueta = "Zona baja moderada";
+  let categoria = "improbable";
+  let etiqueta = "Relieve normal";
+  if (sinDato) {
+    categoria = "sin_dato";
+    etiqueta = "Sin dato DEM";
+  } else if (nivel === "zona_baja_orientativa" || valor >= 0.75) {
+    categoria = "posible";
+    etiqueta = "Posible zona baja (orientativa)";
+  } else if (nivel === "zona_baja_moderada" || valor >= 0.5) {
+    categoria = "posible";
+    etiqueta = "Posible zona baja moderada";
+  }
 
   return {
     valor,
     sinDato,
+    categoria,
     nivel: nivel || (sinDato ? "sin_dato" : "normal"),
     etiqueta
   };
+}
+
+function evaluarCategoriaAnegamientoTramo(arista, vecesReportada, reporteActivo) {
+  const demInfo = obtenerInfoDEMArista(arista);
+  const tierra = esSuperficieTierra(arista);
+  const lluviaSignificativa = precip1hMm >= 2.0 || precip24hMm >= 10.0;
+  const razones = [];
+
+  if (reporteActivo) {
+    razones.push(`reporte activo (${NIVELES_AGUA[reporteActivo.nivelAgua] || "agua acumulada"})`);
+  }
+  if (vecesReportada >= 2) {
+    razones.push(`${vecesReportada} reportes previos`);
+  } else if (vecesReportada === 1) {
+    razones.push("1 reporte previo");
+  }
+  if (!demInfo.sinDato && demInfo.categoria === "posible") {
+    razones.push("cota relativa baja (orientativa)");
+  }
+  if (tierra && lluviaSignificativa) {
+    razones.push("calle de tierra con lluvia");
+  }
+
+  let categoria = "improbable";
+  if (reporteActivo && formatearRespaldoVecinos(reporteActivo) !== "sin confirmar") {
+    categoria = "probable";
+  } else if (reporteActivo || vecesReportada >= 3 || (!demInfo.sinDato && demInfo.categoria === "posible" && lluviaSignificativa)) {
+    categoria = "posible";
+  } else if (demInfo.sinDato && vecesReportada === 0) {
+    categoria = "sin dato";
+  }
+
+  if (razones.length === 0) {
+    razones.push("sin reportes ni señal de zona baja");
+  }
+
+  return { categoria, razones, demInfo };
+}
+
+function registrarSnapshotTormenta(lluvia1h, lluvia24h, cantidadPredichas, cantidadReportadas) {
+  if (lluvia1h < 1.0 && lluvia24h < 5.0 && cantidadReportadas === 0) return;
+  historialTormentasLocal.push({
+    ts: Date.now(),
+    lluvia_1h_mm: Number(lluvia1h.toFixed(1)),
+    lluvia_24h_mm: Number(lluvia24h.toFixed(1)),
+    predichas_posibles_o_probables: cantidadPredichas,
+    reportes_vecinales_activos: cantidadReportadas
+  });
+  if (historialTormentasLocal.length > 120) {
+    historialTormentasLocal = historialTormentasLocal.slice(-120);
+  }
+  localStorage.setItem("sendaverde_tormentas_log", JSON.stringify(historialTormentasLocal));
 }
 
 // --- GEOMETRIA DE CALLES, PROYECCION EXACTA Y NUMERACION POR ALTURA ---
@@ -677,9 +802,9 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
 
   if (!detectada) {
     const maxCalor = Math.max(tempAmbienteReal, termicaReal);
-    if (weatherCodeReal >= 95 || probTormentaProxima) {
+    if (weatherCodeReal >= 95 || probTormentaProxima || precip1hMm >= 5.0) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por tormentas" };
-    } else if (weatherCodeReal === 65 || weatherCodeReal === 82) {
+    } else if (weatherCodeReal === 65 || weatherCodeReal === 82 || precip1hMm >= 2.0) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por lluvias" };
     } else if (vientoKmh >= 50) {
       detectada = { nivel: "amarilla", texto: "Alerta amarilla por vientos" };
@@ -707,41 +832,34 @@ async function cargarNoticiasClimaticasArgentina() {
   const alertaBox = document.getElementById("alerta-regional-box");
   const listaEl = document.getElementById("lista-noticias-clima");
 
+  const lluviaResumen = `Lluvia 1h: ${precip1hMm.toFixed(1)} mm · 24h: ${precip24hMm.toFixed(1)} mm`;
   if (alertaSMNActiva.nivel !== "ninguna") {
     alertaBox.classList.add("alerta-activa");
-    alertaBox.innerHTML = `<strong>America - Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)}. Toma precauciones antes de salir.`;
+    alertaBox.innerHTML = `<strong>America - Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)} (${escapeHTML(lluviaResumen)}).`;
   } else {
     alertaBox.classList.remove("alerta-activa");
-    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin alerta meteorologica registrada en este momento.`;
+    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin alerta meteorologica activa (${escapeHTML(lluviaResumen)}).`;
   }
 
   try {
-    const rssUrl = encodeURIComponent("https://news.google.com/rss/search?q=clima+alerta+meteorologica+SMN+Argentina&hl=es-419&gl=AR&ceid=AR:es-419");
-    const res = await fetch(`https://api.rss2json.com/v1/api.json?rss_url=${rssUrl}`);
-    const data = await res.json();
-
-    if (data && data.items && data.items.length > 0) {
-      listaEl.innerHTML = data.items
-        .slice(0, 5)
-        .map((item) => {
-          const fecha = new Date(item.pubDate).toLocaleDateString("es-AR", {
-            day: "2-digit",
-            month: "short",
-            hour: "2-digit",
-            minute: "2-digit"
-          });
-          const linkSeguro = sanitizarUrlExterna(item.link);
-          const tituloSeguro = escapeHTML(item.title);
-          const autorSeguro = escapeHTML(item.author || "Reporte climatico");
-          return `
-            <a class="noticia-item" href="${linkSeguro}" target="_blank" rel="noopener noreferrer">
-              <div class="noticia-titulo">${tituloSeguro}</div>
-              <div class="noticia-meta">${autorSeguro} - ${escapeHTML(fecha)}</div>
-            </a>
-          `;
-        })
-        .join("");
-      return;
+    const resLocal = await fetch(`${API_BASE}/api/alertas-locales?_t=` + Date.now());
+    if (resLocal.ok) {
+      const itemsLocales = await resLocal.json();
+      if (Array.isArray(itemsLocales) && itemsLocales.length > 0) {
+        listaEl.innerHTML = itemsLocales
+          .slice(0, 5)
+          .map((item) => {
+            const linkSeguro = sanitizarUrlExterna(item.url || "https://www.smn.gob.ar/alertas");
+            return `
+              <a class="noticia-item" href="${linkSeguro}" target="_blank" rel="noopener noreferrer">
+                <div class="noticia-titulo">${escapeHTML(item.titulo)}</div>
+                <div class="noticia-meta">${escapeHTML(item.fuente || "SMN / Fuente local")}</div>
+              </a>
+            `;
+          })
+          .join("");
+        return;
+      }
     }
   } catch (_) {}
 
@@ -751,8 +869,8 @@ async function cargarNoticiasClimaticasArgentina() {
       <div class="noticia-meta">Consulta el mapa oficial de alertas para Buenos Aires y todo el pais</div>
     </a>
     <a class="noticia-item" href="https://www.smn.gob.ar/pronostico" target="_blank" rel="noopener noreferrer">
-      <div class="noticia-titulo">Pronostico y monitoreo de temperaturas extremas en Argentina</div>
-      <div class="noticia-meta">SMN Argentina - Seguimiento de olas de calor y precipitaciones</div>
+      <div class="noticia-titulo">Pronostico y monitoreo de precipitaciones y calor en Argentina</div>
+      <div class="noticia-meta">SMN Argentina - Seguimiento de lluvias y temperaturas extremas</div>
     </a>
   `;
 }
@@ -1088,15 +1206,15 @@ window.enviarFeedbackVecino = function () {
   });
 };
 
-// --- CLIMA Y ALERTA DE HIDRATACION ---
+// --- CLIMA, LLUVIA ACUMULADA Y ALERTA DE HIDRATACION ---
 async function obtenerClimaRealAmerica() {
   let vientoKmh = 0;
   let probTormentaProxima = false;
   try {
     const url =
       "https://api.open-meteo.com/v1/forecast?latitude=-35.4889&longitude=-62.9764" +
-      "&current=temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m,wind_gusts_10m" +
-      "&hourly=weather_code,precipitation_probability&forecast_hours=4&timezone=America%2FArgentina%2FBuenos_Aires&_t=" +
+      "&current=temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m,wind_gusts_10m,precipitation" +
+      "&hourly=weather_code,precipitation,precipitation_probability&past_days=1&forecast_hours=4&timezone=America%2FArgentina%2FBuenos_Aires&_t=" +
       Date.now();
     const res = await fetch(url);
     const data = await res.json();
@@ -1106,9 +1224,21 @@ async function obtenerClimaRealAmerica() {
       weatherCodeReal = data.current.weather_code ?? 0;
       esDiaMeteorologico = data.current.is_day ?? 1;
       vientoKmh = Math.max(data.current.wind_speed_10m ?? 0, (data.current.wind_gusts_10m ?? 0) * 0.85);
+      if (typeof data.current.precipitation === "number") {
+        precip1hMm = Math.max(0, data.current.precipitation);
+      }
+    }
+    if (data && data.hourly && Array.isArray(data.hourly.precipitation)) {
+      const horasRain = data.hourly.precipitation.filter((v) => typeof v === "number" && !Number.isNaN(v));
+      if (horasRain.length > 0) {
+        const ultimas24 = horasRain.slice(-24);
+        precip24hMm = ultimas24.reduce((acc, v) => acc + Math.max(0, v), 0);
+        const ultima1 = horasRain.slice(-1);
+        precip1hMm = Math.max(precip1hMm, ultima1[0] || 0);
+      }
     }
     if (data && data.hourly && Array.isArray(data.hourly.weather_code)) {
-      probTormentaProxima = data.hourly.weather_code.some((c) => c >= 95 || c === 82);
+      probTormentaProxima = data.hourly.weather_code.slice(-4).some((c) => c >= 95 || c === 82);
     }
   } catch (_) {}
 
@@ -1149,10 +1279,10 @@ function renderizarWidgetClima() {
   let desc = "Despejado";
 
   if (code >= 95) {
-    desc = "Tormenta electrica";
+    desc = `Tormenta (${precip1hMm.toFixed(1)} mm/h)`;
     svg = `<svg width="22" height="22" viewBox="0 0 48 48"><path d="M14 31h20a8 8 0 0 0 1-15.9A11 11 0 0 0 13.5 13 9 9 0 0 0 14 31z" fill="#64748b"/><polygon points="24,29 19,38 24,38 21,46 31,35 26,35" fill="#facc15"/></svg>`;
-  } else if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
-    desc = "Lluvia";
+  } else if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) || precip1hMm >= 0.5) {
+    desc = `Lluvia (${precip1hMm.toFixed(1)} mm/h)`;
     svg = `<svg width="22" height="22" viewBox="0 0 48 48"><path d="M14 29h20a8 8 0 0 0 1-15.9A11 11 0 0 0 13.5 11 9 9 0 0 0 14 29z" fill="#94a3b8"/><line x1="17" y1="33" x2="15" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><line x1="24" y1="33" x2="22" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><line x1="31" y1="33" x2="29" y2="41" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/></svg>`;
   } else if (code === 3 || code === 45 || code === 48) {
     desc = "Nublado";
@@ -1174,7 +1304,7 @@ function renderizarWidgetClima() {
   descEl.textContent = desc;
 }
 
-// Geometria solar alineada exactamente con api/main.py (America, Buenos Aires)
+// Geometria solar alineada con api/main.py (America, Buenos Aires)
 function calcularGeometriaSolar(fechaObjetivo) {
   const partes = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Argentina/Buenos_Aires",
@@ -1300,12 +1430,14 @@ function actualizarEstadoSolarYAlertas() {
   }
 }
 
+// Sombra arborea alineada con backend: atenuada en elevaciones bajas (4° a 18°)
 function calcularSombraArborea(arista) {
   let densidadCopa =
     reportesVecinos[arista.id] !== undefined ? reportesVecinos[arista.id] : arista.s;
 
   if (estadoSolar.modoEfectivoNoche) return 1.0;
 
+  const factorElev = Math.min(1.0, Math.max(0.0, (estadoSolar.elevacion - 4.0) / 14.0));
   const alturaCopa = 3 + densidadCopa * 9;
   const elevRad = (Math.max(8, estadoSolar.elevacion) * Math.PI) / 180;
   const longitudSombra = alturaCopa / Math.tan(elevRad);
@@ -1313,7 +1445,8 @@ function calcularSombraArborea(arista) {
   const factorPerpendicular = Math.abs(
     Math.sin(((estadoSolar.azimut - (arista.az || 0)) * Math.PI) / 180)
   );
-  const bonoProyeccion = Math.min(0.24, (longitudSombra / 22) * factorPerpendicular * densidadCopa);
+  const bonoProyeccion =
+    Math.min(0.24, (longitudSombra / 22) * factorPerpendicular * densidadCopa) * factorElev;
 
   return Math.max(0.02, Math.min(1.0, densidadCopa + bonoProyeccion));
 }
@@ -1338,9 +1471,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=43"),
-      fetch("refugios.json?v=43"),
-      fetch("comercios.json?v=43").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=44"),
+      fetch("refugios.json?v=44"),
+      fetch("comercios.json?v=44").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -1388,6 +1521,7 @@ function construirGrafoYCapas() {
     const haloColor = valorColor >= 0.58 ? "#a3e635" : "rgba(255,255,255,0.72)";
     const estaInundada = idsInundadosActivos.has(a.id);
     const demInfo = obtenerInfoDEMArista(a);
+    const esTierra = esSuperficieTierra(a);
 
     if (mostrarRedCompleta) {
       L.polyline(a.c, {
@@ -1410,12 +1544,14 @@ function construirGrafoYCapas() {
     }
 
     const edgeBase = {
+      id: a.id,
       d: a.d,
       s: sombraArb,
       k: a.k || 0.5,
       inundada: estaInundada,
       riesgoAgua: demInfo.valor,
       nivelDem: demInfo.nivel,
+      esTierra,
       n: a.n
     };
 
@@ -1428,7 +1564,18 @@ function construirGrafoYCapas() {
   }
 }
 
-function registrarReporteAnegamiento(direccionTexto, coords) {
+function capturarGPSOpcional() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+      () => resolve(null),
+      { enableHighAccuracy: true, timeout: 3500, maximumAge: 15000 }
+    );
+  });
+}
+
+function registrarReporteAnegamiento(direccionTexto, coords, nivelAgua = "cubre_cordon", fotoDataUrl = null) {
   if (!dentroDeAmerica(coords[0], coords[1])) {
     mostrarToast("El punto seleccionado esta fuera de America.");
     return;
@@ -1440,7 +1587,17 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
       return;
     }
 
+    const gpsActual = await capturarGPSOpcional();
+    if (gpsActual) {
+      const distGPS = distanciaHaversine([gpsActual.lat, gpsActual.lon], puntoProyectado);
+      if (distGPS > 450) {
+        mostrarToast("Tu ubicacion GPS esta lejos de la cuadra reportada (>450 m).");
+        return;
+      }
+    }
+
     const dirFinal = (direccionTexto || arista.n).slice(0, 80);
+    const ahora = Date.now();
     try {
       const res = await fetchAutenticado(`${API_BASE}/api/reportes/agua`, {
         method: "POST",
@@ -1449,7 +1606,12 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
           direccion: dirFinal,
           lat: puntoProyectado[0],
           lon: puntoProyectado[1],
-          coords_arista: arista.c
+          coords_arista: arista.c,
+          nivel_agua: nivelAgua,
+          hora_reporte: ahora,
+          gps_lat: gpsActual ? gpsActual.lat : null,
+          gps_lon: gpsActual ? gpsActual.lon : null,
+          tiene_foto: Boolean(fotoDataUrl)
         })
       });
       if (!res.ok) {
@@ -1463,6 +1625,22 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
       return;
     }
 
+    // Asegurar metadatos locales de nivel/hora/foto si el backend no devuelve esos campos extra
+    reportesAnegamientosActivos = reportesAnegamientosActivos.map((r) => {
+      if (r.aristaId === arista.id) {
+        return {
+          ...r,
+          nivelAgua: r.nivelAgua || nivelAgua,
+          tsReporte: r.tsReporte || ahora,
+          fotoUrl: fotoDataUrl || r.fotoUrl || null
+        };
+      }
+      return r;
+    });
+    localStorage.setItem("sendaverde_agua_activos", JSON.stringify(reportesAnegamientosActivos));
+
+    registrarSnapshotTormenta(precip1hMm, precip24hMm, 0, reportesAnegamientosActivos.length);
+
     mostrarAnegamientos = true;
     document.getElementById("toggle-anegamientos").checked = true;
     map.addLayer(capaAnegamientosGroup);
@@ -1471,7 +1649,7 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
     construirGrafoYCapas();
     verificarExpiracionAnegamientos();
     map.setView(puntoProyectado, 16);
-    mostrarToast(`Anegamiento publicado en ${dirFinal} por 30 minutos.`);
+    mostrarToast(`Reporte registrado (${NIVELES_AGUA[nivelAgua] || "agua acumulada"}) en ${dirFinal}.`);
   });
 }
 
@@ -1488,18 +1666,19 @@ function verificarExpiracionAnegamientos() {
   }
 
   const rep = reportesAnegamientosActivos[reportesAnegamientosActivos.length - 1];
-  const minsRestantes = Math.max(0, Math.round((rep.expira - ahora) / 60000));
-  const veces = historialAnegamientos[rep.aristaId] || 1;
+  const edadTxt = formatearEdadReporte(rep.tsReporte || rep.creado || (rep.expira - DURACION_ANEGAMIENTO_MS));
+  const respaldoTxt = formatearRespaldoVecinos(rep);
+  const nivelTxt = NIVELES_AGUA[rep.nivelAgua] || "Agua acumulada";
   const idSeguro = escapeHTML(rep.aristaId);
 
   banner.classList.remove("oculto");
   banner.innerHTML = `
     <div class="banner-agua-top">
-      <span><strong>${escapeHTML(rep.direccion)}</strong> sigue anegada? (${minsRestantes} min - ${veces} reg.)</span>
+      <span><strong>${escapeHTML(rep.direccion)}</strong> · ${escapeHTML(nivelTxt)} (${escapeHTML(edadTxt)} · ${escapeHTML(respaldoTxt)})</span>
       <button class="btn-close" onclick="document.getElementById('banner-verificacion-agua').classList.add('oculto')">Cerrar</button>
     </div>
     <div class="banner-agua-btns">
-      <button class="btn-agua-ok" onclick="confirmarSigueInundada('${idSeguro}')">Si, sigue (+30 min)</button>
+      <button class="btn-agua-ok" onclick="confirmarSigueInundada('${idSeguro}')">Confirmar que sigue</button>
       <button class="btn-agua-no" onclick="marcarYaBajoAgua('${idSeguro}')">Ya bajo el agua</button>
     </div>
   `;
@@ -1512,7 +1691,7 @@ window.confirmarSigueInundada = function (aristaId) {
         method: "POST"
       });
       if (!res.ok) {
-        const msgErr = await extraerDetalleError(res, "No se pudo extender el reporte.");
+        const msgErr = await extraerDetalleError(res, "No se pudo confirmar el reporte.");
         mostrarToast(msgErr);
         return;
       }
@@ -1523,7 +1702,7 @@ window.confirmarSigueInundada = function (aristaId) {
     }
     dibujarCapaAnegamientos();
     verificarExpiracionAnegamientos();
-    mostrarToast("Alerta extendida 30 minutos mas.");
+    mostrarToast("Confirmacion vecinal registrada.");
   });
 };
 
@@ -1540,13 +1719,13 @@ window.marcarYaBajoAgua = function (aristaId) {
       }
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast(e.message || "Error al despejar la calle.");
+      mostrarToast(e.message || "Error al registrar que bajo el agua.");
       return;
     }
     dibujarCapaAnegamientos();
     construirGrafoYCapas();
     verificarExpiracionAnegamientos();
-    mostrarToast("Calle despejada nuevamente.");
+    mostrarToast("Reporte de agua dado de baja.");
   });
 };
 
@@ -1555,26 +1734,32 @@ function dibujarCapaAnegamientos() {
   capaAnegamientosGroup.clearLayers();
   const ahora = Date.now();
 
+  const activosPorArista = new Map();
+  reportesAnegamientosActivos
+    .filter((r) => r.expira > ahora)
+    .forEach((r) => {
+      activosPorArista.set(r.aristaId, r);
+    });
+
+  let predichasCount = 0;
+
   for (const a of grafo.aristas) {
     const vecesReportada = historialAnegamientos[a.id] || 0;
-    const demInfo = obtenerInfoDEMArista(a);
-    const esZonaBajaDEM =
-      !demInfo.sinDato &&
-      (demInfo.nivel === "zona_baja_orientativa" ||
-        demInfo.nivel === "zona_baja_moderada" ||
-        demInfo.valor >= 0.5);
+    const repActivo = activosPorArista.get(a.id) || null;
+    const evalTramo = evaluarCategoriaAnegamientoTramo(a, vecesReportada, repActivo);
 
-    if (vecesReportada > 0 || esZonaBajaDEM) {
-      const intensidad = Math.min(0.88, 0.32 + vecesReportada * 0.14 + demInfo.valor * 0.35);
-      const grosor = Math.min(9, 4 + vecesReportada * 1.2 + (esZonaBajaDEM ? 1.5 : 0));
-      const cotaTxt = a.elev_m ? ` - Cota DEM: ${a.elev_m} m` : "";
-      const demTxt = demInfo.sinDato
-        ? "Sin dato DEM en este tramo"
-        : `${demInfo.etiqueta} (<strong>${Math.round(demInfo.valor * 100)}%</strong>)${cotaTxt}`;
-      const estadoZona =
-        vecesReportada >= 3
-          ? `<br><span style="color:#0369a1;font-weight:800;">Zona propensa a anegamientos (historial vecinal)</span>`
+    if (evalTramo.categoria === "posible" || evalTramo.categoria === "probable") {
+      predichasCount++;
+    }
+
+    if (vecesReportada > 0 || evalTramo.categoria === "posible") {
+      const intensidad = evalTramo.categoria === "posible" ? 0.68 : 0.36;
+      const grosor = evalTramo.categoria === "posible" ? 6 : 4;
+      const cotaEntera =
+        typeof a.elev_m === "number" && Number.isFinite(a.elev_m)
+          ? `<br>Cota aproximada: ~${Math.round(a.elev_m)} m (DEM orientativo)`
           : "";
+      const razonesTxt = evalTramo.razones.map((r) => escapeHTML(r)).join(" · ");
 
       L.polyline(a.c, {
         color: "#0284c7",
@@ -1585,37 +1770,46 @@ function dibujarCapaAnegamientos() {
       })
         .addTo(capaAnegamientosGroup)
         .bindPopup(
-          `<strong>${escapeHTML(a.n)}</strong>${estadoZona}<br>` +
-          `Relieve relativo: ${demTxt}<br>` +
-          `Reportes vecinales historicos: <strong>${vecesReportada}</strong>`
+          `<strong>${escapeHTML(a.n)}</strong><br>` +
+          `Estado: <strong>${escapeHTML(evalTramo.categoria)}</strong> (orientativo)<br>` +
+          `Motivos: ${razonesTxt}<br>` +
+          `Reportes historicos: <strong>${vecesReportada}</strong>${cotaEntera}`
         );
     }
   }
 
-  reportesAnegamientosActivos
-    .filter((r) => r.expira > ahora)
-    .forEach((r) => {
-      const veces = historialAnegamientos[r.aristaId] || 1;
-      const mins = Math.max(1, Math.round((r.expira - ahora) / 60000));
+  registrarSnapshotTormenta(precip1hMm, precip24hMm, predichasCount, activosPorArista.size);
 
-      L.polyline(r.coordsArista, {
-        color: "#38bdf8",
-        weight: 8,
-        opacity: 0.95,
-        lineCap: "round"
-      }).addTo(capaAnegamientosGroup);
+  activosPorArista.forEach((r) => {
+    const edadTxt = formatearEdadReporte(r.tsReporte || r.creado || (r.expira - DURACION_ANEGAMIENTO_MS));
+    const respaldoTxt = formatearRespaldoVecinos(r);
+    const nivelTxt = NIVELES_AGUA[r.nivelAgua] || "Agua acumulada";
+    const fotoHtml = r.fotoUrl
+      ? `<br><img src="${sanitizarUrlExterna(r.fotoUrl)}" alt="Foto del reporte" style="max-width:160px;border-radius:8px;margin-top:6px;" />`
+      : "";
 
-      const iconAgua = L.divIcon({
-        className: "pin-refugio-wrap",
-        html: `<div class="pin-refugio-head" style="background:#0369a1;">AGUA</div><span class="pin-refugio-tag" style="opacity:1;visibility:visible;">Anegado (${mins}m - ${veces}x)</span>`,
-        iconSize: [210, 30],
-        iconAnchor: [14, 28]
-      });
+    L.polyline(r.coordsArista, {
+      color: "#38bdf8",
+      weight: 8,
+      opacity: 0.95,
+      lineCap: "round"
+    }).addTo(capaAnegamientosGroup);
 
-      L.marker([r.lat, r.lon], { icon: iconAgua, zIndexOffset: 950 })
-        .addTo(capaAnegamientosGroup)
-        .bindPopup(`<strong>${escapeHTML(r.direccion)}</strong><br>Anegamiento activo (${mins} min restantes)<br>Historial: ${veces}x`);
+    const iconAgua = L.divIcon({
+      className: "pin-refugio-wrap",
+      html: `<div class="pin-refugio-head" style="background:#0369a1;">AGUA</div><span class="pin-refugio-tag" style="opacity:1;visibility:visible;">${escapeHTML(edadTxt)} · ${escapeHTML(respaldoTxt)}</span>`,
+      iconSize: [230, 30],
+      iconAnchor: [14, 28]
     });
+
+    L.marker([r.lat, r.lon], { icon: iconAgua, zIndexOffset: 950 })
+      .addTo(capaAnegamientosGroup)
+      .bindPopup(
+        `<strong>${escapeHTML(r.direccion)}</strong><br>` +
+        `Nivel: <strong>${escapeHTML(nivelTxt)}</strong><br>` +
+        `Registrado ${escapeHTML(edadTxt)} · Respaldo: <strong>${escapeHTML(respaldoTxt)}</strong>${fotoHtml}`
+      );
+  });
 }
 
 function estaAbiertoAhora(refugio) {
@@ -1851,25 +2045,6 @@ async function geocodificarDireccionAmerica(texto) {
     catalogoBuscable.find((item) => normalizarTexto(item.nombre).includes(norm));
   if (enCatalogo) return enCatalogo;
 
-  try {
-    const query = encodeURIComponent(`${limpio}, America, Partido de Rivadavia, Buenos Aires, Argentina`);
-    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${query}&viewbox=-63.02,-35.46,-62.93,-35.52&bounded=1&limit=1`;
-    const res = await fetch(url, { headers: { "Accept-Language": "es" } });
-    const data = await res.json();
-    if (data && data.length > 0) {
-      const lat = parseFloat(data[0].lat);
-      const lon = parseFloat(data[0].lon);
-      if (!dentroDeAmerica(lat, lon)) return null;
-      const { arista, puntoProyectado } = aristaMasCercana([lat, lon]);
-      return {
-        nombre: limpio,
-        lat: puntoProyectado[0],
-        lon: puntoProyectado[1],
-        arista
-      };
-    }
-  } catch (_) {}
-
   return null;
 }
 
@@ -1983,11 +2158,14 @@ function abrirInspectorCuadra(arista, puntoExacto) {
   const pctSombra = Math.round(sombraArb * 100);
   const tempEst = estimarTemperaturaPunto(sombraArb, arista.k || 0.5).toFixed(1);
   const vecesInundada = historialAnegamientos[arista.id] || 0;
-  const demInfo = obtenerInfoDEMArista(arista);
-  const riesgoTexto = demInfo.sinDato
-    ? `s/d (${vecesInundada}x)`
-    : `${Math.round(demInfo.valor * 100)}% (${vecesInundada}x)`;
-  const cotaInfo = arista.elev_m ? ` - Cota ${arista.elev_m}m` : "";
+  const repActivo = reportesAnegamientosActivos.find((r) => r.aristaId === arista.id && r.expira > Date.now()) || null;
+  const evalTramo = evaluarCategoriaAnegamientoTramo(arista, vecesInundada, repActivo);
+
+  const cotaInfo =
+    typeof arista.elev_m === "number" && Number.isFinite(arista.elev_m)
+      ? ` · ~${Math.round(arista.elev_m)} m (DEM orientativo)`
+      : "";
+  const tierraInfo = esSuperficieTierra(arista) ? " · Calle de tierra" : "";
 
   const alturaEst = estimarAlturaEnPunto(arista, puntoExacto);
   const nombreBase = arista.n || "Calle de America";
@@ -2013,7 +2191,7 @@ function abrirInspectorCuadra(arista, puntoExacto) {
   panel.classList.remove("oculto");
   panel.innerHTML = `
     <div class="modal-header">
-      <span class="modal-titulo">${escapeHTML(nombreConAltura)}${cotaInfo}</span>
+      <span class="modal-titulo">${escapeHTML(nombreConAltura)}${cotaInfo}${tierraInfo}</span>
       <button class="btn-close" onclick="cerrarInspector()">Cerrar</button>
     </div>
     ${notaHoraReporte}
@@ -2023,13 +2201,16 @@ function abrirInspectorCuadra(arista, puntoExacto) {
         <span class="metrica-label">Sombra ahora</span>
       </div>
       <div class="metrica-box">
-        <span class="metrica-valor">${tempEst}°C</span>
+        <span class="metrica-valor">~${tempEst}°C</span>
         <span class="metrica-label">Temp. estimada</span>
       </div>
       <div class="metrica-box">
-        <span class="metrica-valor">${riesgoTexto}</span>
-        <span class="metrica-label">${escapeHTML(demInfo.etiqueta)}</span>
+        <span class="metrica-valor">${escapeHTML(evalTramo.categoria)}</span>
+        <span class="metrica-label">${escapeHTML(evalTramo.demInfo.etiqueta)}</span>
       </div>
+    </div>
+    <div style="font-size:0.76rem;color:var(--text-secondary);margin-bottom:8px;">
+      Motivos: ${escapeHTML(evalTramo.razones.join(" · "))} (${vecesInundada} rep. previos). Señal de relieve orientativa, no probabilidad.
     </div>
     <div class="acciones-ab-rapidas">
       <button class="btn-ab-punto origen" id="btn-insp-origen">Salir desde aca</button>
@@ -2044,7 +2225,7 @@ function abrirInspectorCuadra(arista, puntoExacto) {
       </button>
     </div>
     <button class="btn-whatsapp" id="btn-insp-agua" style="background:#0284c7;color:#ffffff;margin-top:8px;">
-      Reportar calle anegada aca (30 min)
+      Reportar calle anegada aca
     </button>
   `;
 
@@ -2053,7 +2234,8 @@ function abrirInspectorCuadra(arista, puntoExacto) {
   document.getElementById("btn-insp-destino").onclick = () =>
     usarPuntoComoDestino(nombreConAltura, puntoExacto[0], puntoExacto[1], arista);
   document.getElementById("btn-insp-agua").onclick = () => {
-    registrarReporteAnegamiento(nombreConAltura, puntoExacto);
+    document.getElementById("input-dir-agua").value = nombreConAltura;
+    document.getElementById("modal-reporte-agua").classList.remove("oculto");
     cerrarInspector();
   };
 }
@@ -2278,6 +2460,22 @@ function configurarEventos() {
     });
   }
 
+  // Foto opcional en reporte de agua
+  const inputFotoAgua = document.getElementById("input-foto-agua");
+  if (inputFotoAgua) {
+    inputFotoAgua.addEventListener("change", () => {
+      const file = inputFotoAgua.files && inputFotoAgua.files[0];
+      const preview = document.getElementById("preview-foto-agua");
+      if (!file || !preview) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        preview.dataset.fotoUrl = typeof reader.result === "string" ? reader.result : "";
+        preview.innerHTML = `<img src="${sanitizarUrlExterna(preview.dataset.fotoUrl)}" alt="Vista previa" style="max-height:90px;border-radius:8px;margin-top:6px;" />`;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
   document.querySelectorAll(".quick-dest").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const destNombre = btn.dataset.destino;
@@ -2434,9 +2632,11 @@ function configurarEventos() {
 
   document.getElementById("btn-confirmar-agua").addEventListener("click", async () => {
     const dir = document.getElementById("input-dir-agua").value;
+    const nivelSel = document.getElementById("select-nivel-agua")?.value || "cubre_cordon";
+    const fotoUrl = document.getElementById("preview-foto-agua")?.dataset?.fotoUrl || null;
     const encontrado = await geocodificarDireccionAmerica(dir);
     if (encontrado) {
-      registrarReporteAnegamiento(encontrado.nombre, [encontrado.lat, encontrado.lon]);
+      registrarReporteAnegamiento(encontrado.nombre, [encontrado.lat, encontrado.lon], nivelSel, fotoUrl);
       cerrarModalAgua();
     } else {
       mostrarToast("No encontramos esa calle. Toca 'Marcar mapa' para marcarla directo.");
@@ -2566,8 +2766,9 @@ function configurarEventos() {
       activarModoSeleccionMapa(null);
       if (origenObj) calcularYRutar(true);
     } else if (seleccionandoEnMapa === "agua") {
-      registrarReporteAnegamiento(nombreCalle, puntoExacto);
-      cerrarModalAgua();
+      document.getElementById("input-dir-agua").value = nombreCalle;
+      document.getElementById("modal-reporte-agua").classList.remove("oculto");
+      activarModoSeleccionMapa(null);
     } else if (arista && distancia < 75) {
       abrirInspectorCuadra(arista, puntoExacto);
     }
@@ -2654,8 +2855,8 @@ function elegirNodoEntradaYSalida(obj) {
   return mejorId;
 }
 
-// --- DIJKSTRA CON BINARY MIN-HEAP O(E log V) ---
-function dijkstra(inicioId, finId, tipo) {
+// --- DIJKSTRA CON EXCLUSION DE AGUA ACTIVA Y FALLBACK CON ADVERTENCIA ---
+function ejecutarDijkstraConPoliticaAgua(inicioId, finId, tipo, excluirAguaActiva) {
   const dist = {};
   const prev = {};
   const visitados = new Set();
@@ -2667,10 +2868,11 @@ function dijkstra(inicioId, finId, tipo) {
   dist[inicioId] = 0;
   pq.push(inicioId, 0);
 
-  const hayAlertaLluvia =
-    alertaSMNActiva.texto.includes("tormenta") ||
-    alertaSMNActiva.texto.includes("lluvia") ||
-    (weatherCodeReal >= 51 && weatherCodeReal <= 99);
+  // Umbral real de lluvia acumulada para activar el prior suave de relieve y tierra
+  const superaUmbralLluvia = precip1hMm >= 2.0 || precip24hMm >= 10.0;
+  const factorLluvia = superaUmbralLluvia
+    ? Math.min(2.5, Math.max(0.5, precip1hMm / 6.0 + precip24hMm / 25.0))
+    : 0.0;
 
   while (pq.size > 0) {
     const actual = pq.pop();
@@ -2681,15 +2883,26 @@ function dijkstra(inicioId, finId, tipo) {
 
     for (const arista of adyacencia[u] || []) {
       if (visitados.has(arista.to)) continue;
+      if (excluirAguaActiva && arista.inundada) continue;
+
       let peso = arista.d;
-      const penalizacionAguaActiva = arista.inundada ? 18.0 : 0;
+
+      // Si no hay alternativa sin agua y se permite cruzar agua activa, aplicamos penalizacion alta pero finita
+      const penalizacionAguaActiva = !excluirAguaActiva && arista.inundada ? 12.0 : 0.0;
+
+      // Prior DEM suave solo cuando hay acumulado real de lluvia por encima del umbral
       const esZonaBaja =
         arista.nivelDem === "zona_baja_orientativa" ||
         arista.nivelDem === "zona_baja_moderada" ||
         (arista.riesgoAgua || 0) >= 0.5;
       const penalizacionDEM =
-        hayAlertaLluvia && esZonaBaja ? (arista.riesgoAgua || 0) * 6.5 : 0;
-      const penalizacionHidrica = penalizacionAguaActiva + penalizacionDEM;
+        superaUmbralLluvia && esZonaBaja ? (arista.riesgoAgua || 0) * 0.8 * factorLluvia : 0.0;
+
+      // Superficie de tierra pesa mas que la cota relativa bajo lluvia
+      const penalizacionTierra =
+        superaUmbralLluvia && arista.esTierra ? 1.4 * factorLluvia : 0.0;
+
+      const penalizacionHidrica = penalizacionAguaActiva + penalizacionDEM + penalizacionTierra;
 
       if (tipo === "directa") {
         peso = arista.d * (1 + penalizacionHidrica);
@@ -2714,7 +2927,18 @@ function dijkstra(inicioId, finId, tipo) {
     camino.unshift(prev[curr].arista);
     curr = prev[curr].nodo;
   }
-  return camino;
+  const alcanzoDestino = curr === inicioId || inicioId === finId;
+  return { camino, alcanzoDestino };
+}
+
+function dijkstra(inicioId, finId, tipo) {
+  const sinAgua = ejecutarDijkstraConPoliticaAgua(inicioId, finId, tipo, true);
+  if (sinAgua.alcanzoDestino && sinAgua.camino.length > 0) {
+    return { tramos: sinAgua.camino, cruzaAguaActiva: false };
+  }
+  const conAgua = ejecutarDijkstraConPoliticaAgua(inicioId, finId, tipo, false);
+  const cruzaAgua = conAgua.camino.some((a) => a.inundada);
+  return { tramos: conAgua.camino, cruzaAguaActiva: cruzaAgua };
 }
 
 function resumirMetricasTramos(tramos) {
@@ -2767,6 +2991,7 @@ function generarPasosNavegacion(tramos) {
       grupos[grupos.length - 1].metros += t.d;
       grupos[grupos.length - 1].pFin = pFin;
       grupos[grupos.length - 1].rumboSalida = rumbo;
+      grupos[grupos.length - 1].inundada = grupos[grupos.length - 1].inundada || Boolean(t.inundada);
     } else {
       grupos.push({
         nombre,
@@ -2774,7 +2999,8 @@ function generarPasosNavegacion(tramos) {
         pInicio,
         pFin,
         rumboEntrada: rumbo,
-        rumboSalida: rumbo
+        rumboSalida: rumbo,
+        inundada: Boolean(t.inundada)
       });
     }
   }
@@ -2783,6 +3009,7 @@ function generarPasosNavegacion(tramos) {
   for (let i = 0; i < grupos.length; i++) {
     const actual = grupos[i];
     const distRedondeada = Math.max(10, Math.round(actual.metros / 10) * 10);
+    const avisoAgua = actual.inundada ? " · ATENCION: tramo con agua reportada" : "";
 
     if (i < grupos.length - 1) {
       const siguiente = grupos[i + 1];
@@ -2803,13 +3030,13 @@ function generarPasosNavegacion(tramos) {
 
       pasos.push({
         icono,
-        principal: `Segui ${distRedondeada} m por ${actual.nombre} y ${giroTexto} en ${siguiente.nombre}`,
+        principal: `Segui ${distRedondeada} m por ${actual.nombre} y ${giroTexto} en ${siguiente.nombre}${avisoAgua}`,
         secundario: `Paso ${i + 1} de ${grupos.length} - Toca para ${listaPasosExpandida ? "contraer" : "ver todos los giros"}`
       });
     } else {
       pasos.push({
         icono: "LLEGADA",
-        principal: `Camina ${distRedondeada} m por ${actual.nombre} hasta llegar a destino`,
+        principal: `Camina ${distRedondeada} m por ${actual.nombre} hasta llegar a destino${avisoAgua}`,
         secundario: `Tramo final - ${destinoObj ? destinoObj.nombre : ""}`
       });
     }
@@ -2853,7 +3080,7 @@ function calcularYRutar(ajustarZoom = true) {
 
   const nodoInicio = elegirNodoEntradaYSalida(origenObj);
   const nodoFin = elegirNodoEntradaYSalida(destinoObj);
-  const tramos = dijkstra(nodoInicio, nodoFin, modoRuta);
+  const { tramos, cruzaAguaActiva } = dijkstra(nodoInicio, nodoFin, modoRuta);
 
   capaRutaGroup.clearLayers();
 
@@ -2895,32 +3122,39 @@ function calcularYRutar(ajustarZoom = true) {
 
   if (!estadoSolar.modoEfectivoNoche && tramos.length > 0) {
     if (modoRuta !== "directa") {
-      const tramosDirecta = dijkstra(nodoInicio, nodoFin, "directa");
-      const metricasDirecta = resumirMetricasTramos(tramosDirecta);
-      const ahorroTemp = +(metricasDirecta.tempMedia - metricasActual.tempMedia).toFixed(1);
+      const resDirecta = dijkstra(nodoInicio, nodoFin, "directa");
+      const metricasDirecta = resumirMetricasTramos(resDirecta.tramos);
+      const difTemp = metricasDirecta.tempMedia - metricasActual.tempMedia;
+      const ahorroRedondeado = Number(redondearA05(difTemp));
       const ahorroSolMetros = Math.max(0, metricasDirecta.metrosSolDirecto - metricasActual.metrosSolDirecto);
 
-      if (ahorroTemp >= 0.2 || ahorroSolMetros >= 15) {
+      if (ahorroRedondeado >= 0.5 || ahorroSolMetros >= 15) {
         const partes = [];
-        if (ahorroTemp >= 0.2) partes.push(`-${ahorroTemp.toFixed(1)}°C menos`);
-        if (ahorroSolMetros >= 15) partes.push(`-${ahorroSolMetros} m de sol directo`);
-        ahorroWhatsapp = partes.join(" - ");
+        if (ahorroRedondeado >= 0.5) partes.push(`~${ahorroRedondeado.toFixed(1)}°C menos (estimado)`);
+        if (ahorroSolMetros >= 15) partes.push(`-${ahorroSolMetros} m de sol directo (estimado)`);
+        ahorroWhatsapp = partes.join(" · ");
         badgeComparadorHtml = `<div style="font-size:0.78rem;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(16,185,129,0.16);">Ahorro vs. camino directo: <strong>${escapeHTML(ahorroWhatsapp)}</strong></div>`;
       } else {
-        badgeComparadorHtml = `<div style="font-size:0.76rem;opacity:0.85;">Este ya es el trayecto optimo disponible en esta zona.</div>`;
+        badgeComparadorHtml = `<div style="font-size:0.76rem;opacity:0.85;">Diferencia termica estimada menor a 0.5°C en este trayecto.</div>`;
       }
     } else {
-      const tramosSombra = dijkstra(nodoInicio, nodoFin, "sombra");
-      const metricasSombra = resumirMetricasTramos(tramosSombra);
-      const difTemp = +(metricasActual.tempMedia - metricasSombra.tempMedia).toFixed(1);
-      if (difTemp >= 0.3) {
-        badgeComparadorHtml = `<div style="font-size:0.78rem;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(245,158,11,0.18);">Consejo: en modo <strong>Mas sombra</strong> bajas <strong>${difTemp.toFixed(1)}°C</strong> en este viaje.</div>`;
+      const resSombra = dijkstra(nodoInicio, nodoFin, "sombra");
+      const metricasSombra = resumirMetricasTramos(resSombra.tramos);
+      const difTemp = Number(redondearA05(metricasActual.tempMedia - metricasSombra.tempMedia));
+      if (difTemp >= 0.5) {
+        badgeComparadorHtml = `<div style="font-size:0.78rem;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(245,158,11,0.18);">Estimado: en modo <strong>Mas sombra</strong> bajas ~<strong>${difTemp.toFixed(1)}°C</strong>.</div>`;
       }
     }
   }
 
+  let alertaAguaRutaHtml = "";
+  if (cruzaAguaActiva) {
+    alertaAguaRutaHtml = `<div style="font-size:0.8rem;font-weight:800;padding:6px 8px;border-radius:8px;background:rgba(220,38,38,0.18);color:#b91c1c;">Advertencia: no hay ruta alternativa sin agua reportada; este trayecto cruza un tramo con agua activa.</div>`;
+    mostrarToast("Advertencia: la ruta cruza un tramo con agua reportada por no haber alternativa.");
+  }
+
   L.polyline(puntosRuta, {
-    color: modoRuta === "sombra" ? "#a3e635" : "#ffffff",
+    color: cruzaAguaActiva ? "#f59e0b" : (modoRuta === "sombra" ? "#a3e635" : "#ffffff"),
     weight: 12,
     opacity: 0.92,
     lineCap: "round",
@@ -2976,9 +3210,10 @@ function calcularYRutar(ajustarZoom = true) {
       <button class="btn-close" onclick="document.getElementById('burbuja-ruta').classList.add('oculto')">Cerrar</button>
     </div>
     <div class="ruta-compacta-stats">
-      <span>${porcentajeSombra}% sombra - ${minutosCaminando} min (${Math.round(metrosTotales)} m) - ${tempPromedioRuta}°C</span>
+      <span>${porcentajeSombra}% sombra - ${minutosCaminando} min (${Math.round(metrosTotales)} m) - ~${tempPromedioRuta}°C est.</span>
       <button class="btn-wsp-mini" id="btn-wsp-ruta">Compartir WhatsApp</button>
     </div>
+    ${alertaAguaRutaHtml}
     ${badgeComparadorHtml}
   `;
 

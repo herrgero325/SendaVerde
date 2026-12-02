@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>SendaVerde - America</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=43" />
+  <link rel="stylesheet" href="style.css?v=44" />
 </head>
 <body class="tema-dia">
   <div id="map"></div>
@@ -64,15 +64,13 @@
     </div>
   </header>
 
-  <!-- CONTENEDOR APILADO DE AVISOS SUPERIORES (EVITA SOLAPAMIENTOS) -->
+  <!-- CONTENEDOR APILADO DE AVISOS SUPERIORES -->
   <div class="top-notices-stack">
-    <!-- Banner de seleccion directa en mapa -->
     <div id="banner-seleccion-mapa" class="banner-seleccion-mapa oculto">
       <span id="texto-seleccion-mapa">Toca un punto exacto de la calle en el mapa</span>
       <button id="btn-cancelar-seleccion" class="btn-cancelar-sel">Cancelar</button>
     </div>
 
-    <!-- Barra de navegacion paso a paso -->
     <div id="barra-paso-a-paso" class="barra-paso-a-paso oculto">
       <div id="paso-icono" class="paso-icono">AVANCE</div>
       <div class="paso-texto">
@@ -81,10 +79,7 @@
       </div>
     </div>
 
-    <!-- Banner de verificacion de calle anegada -->
     <div id="banner-verificacion-agua" class="banner-agua oculto"></div>
-
-    <!-- Cinta dinamica de hidratacion / calor -->
     <div id="cinta-salud" class="cinta-salud oculto"></div>
   </div>
 
@@ -135,7 +130,7 @@
     </div>
 
     <label class="switch-row" style="margin-top:10px;">
-      <span>Zonas de anegamiento</span>
+      <span>Zonas y reportes de agua</span>
       <input type="checkbox" id="toggle-anegamientos" checked />
       <span class="switch-slider"></span>
     </label>
@@ -152,19 +147,33 @@
     </div>
   </div>
 
-  <!-- Modal rapido de reporte de anegamiento -->
+  <!-- Modal rapido de reporte de anegamiento con nivel y foto opcional -->
   <div id="modal-reporte-agua" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">Reportar calle anegada</span>
       <button class="btn-close" onclick="cerrarModalAgua()">Cerrar</button>
     </div>
-    <p class="modal-desc">El aviso queda activo por 30 minutos para desviar recorridos y registra el historial de la cuadra.</p>
+    <p class="modal-desc">Indica nivel de agua y gravedad observada. Se registra con hora y respaldo vecinal (no es un porcentaje de probabilidad).</p>
     <div class="input-box modal-input-box">
       <input type="text" id="input-dir-agua" placeholder="Calle y altura (ej: Marcos Cachau 250)..." maxlength="80" />
       <button id="btn-mapa-agua" class="btn-micro-input" title="Tocar calle en el mapa">Marcar mapa</button>
     </div>
+    <div class="modal-input-box" style="display:flex;flex-direction:column;gap:6px;">
+      <label for="select-nivel-agua" style="font-size:0.78rem;font-weight:800;">Nivel / gravedad observada</label>
+      <select id="select-nivel-agua" style="border:none;background:transparent;color:var(--text-primary);font-weight:700;outline:none;padding:4px 0;">
+        <option value="cubre_cordon">Cubre el cordon</option>
+        <option value="pasa_tobillo">Pasa el tobillo</option>
+        <option value="no_cruza_pie">No se cruza a pie</option>
+        <option value="no_pasa_auto">No pasa un auto</option>
+      </select>
+    </div>
+    <div class="modal-input-box" style="display:flex;flex-direction:column;gap:4px;">
+      <label for="input-foto-agua" style="font-size:0.78rem;font-weight:800;">Foto opcional</label>
+      <input type="file" id="input-foto-agua" accept="image/*" capture="environment" style="font-size:0.78rem;" />
+      <div id="preview-foto-agua"></div>
+    </div>
     <button id="btn-confirmar-agua" class="btn-whatsapp" style="background:#0284c7;color:#ffffff;">
-      Publicar alerta de agua
+      Publicar reporte de agua
     </button>
   </div>
 
@@ -246,7 +255,6 @@
       <button id="btn-onboard-gps" class="btn-onboard-gps">Usar GPS</button>
     </div>
 
-    <!-- Accesos rapidos claros (Ninos / Familias / Adultos mayores) -->
     <div class="quick-strip" aria-label="Destinos y filtros rapidos">
       <button type="button" class="quick-chip quick-dest" data-destino="Plaza Colon">
         <svg class="ico-svg" viewBox="0 0 24 24"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1114.5 9 2.5 2.5 0 0112 11.5z"/></svg>
@@ -266,7 +274,6 @@
       </button>
     </div>
 
-    <!-- Tarjeta unificada de Origen y Destino -->
     <div class="route-card">
       <div class="ab-inputs">
         <div class="input-box origen-box">
@@ -291,7 +298,6 @@
       <button id="btn-invertir-ab" class="btn-swap-ab" title="Invertir salida y destino">Invertir</button>
     </div>
 
-    <!-- Selectores de tipo de recorrido -->
     <div class="action-row">
       <div class="mode-pills">
         <button id="modo-sombra" class="mode-pill activo" data-modo="sombra">Mas sombra</button>
@@ -314,6 +320,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=43"></script>
+  <script src="app.js?v=44"></script>
 </body>
 </html>

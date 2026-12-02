@@ -770,7 +770,7 @@ body.tema-noche .sos-item {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .metrica-box {
@@ -856,7 +856,6 @@ body.tema-noche .sos-item {
   cursor: pointer;
 }
 
-/* --- BOTONES RAPIDOS PARA NINOS Y FAMILIAS --- */
 .quick-strip {
   display: flex;
   gap: 6px;
