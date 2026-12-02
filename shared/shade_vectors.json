@@ -1,0 +1,42 @@
+[
+  {
+    "id": "mediodia_arbol_alto",
+    "az_deg": 45.0,
+    "solar_alt_deg": 65.0,
+    "base_shade": 0.72,
+    "heat_retention": 0.15,
+    "is_rural": false,
+    "expected_shade": 0.72,
+    "expected_freshness": 0.785
+  },
+  {
+    "id": "sol_bajo_atenuado",
+    "az_deg": 90.0,
+    "solar_alt_deg": 12.0,
+    "base_shade": 0.80,
+    "heat_retention": 0.20,
+    "is_rural": false,
+    "expected_shade": 0.56,
+    "expected_freshness": 0.648
+  },
+  {
+    "id": "tramo_rural_borde",
+    "az_deg": 120.0,
+    "solar_alt_deg": 50.0,
+    "base_shade": 0.40,
+    "heat_retention": 0.30,
+    "is_rural": true,
+    "expected_shade": 0.05,
+    "expected_freshness": 0.125
+  },
+  {
+    "id": "noche_sin_sol",
+    "az_deg": 0.0,
+    "solar_alt_deg": -5.0,
+    "base_shade": 0.50,
+    "heat_retention": 0.25,
+    "is_rural": false,
+    "expected_shade": 0.0,
+    "expected_freshness": 0.3125
+  }
+]

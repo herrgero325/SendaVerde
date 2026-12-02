@@ -66,6 +66,30 @@ DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
 MAX_VIDA_ANEGAMIENTO_MS = 3 * 3600 * 1000
 MARGEN_PURGA_MS = 15 * 60 * 1000
 VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000
+RADIO_CONFIRMACION_METROS = 15.0
+MIN_VECINOS_CONFIRMACION = 2
+
+NivelAgua = Literal[
+    "no_se_cruza_a_pie",
+    "cubre_el_cordon",
+    "pasa_el_tobillo",
+    "no_pasa_un_auto",
+]
+
+ETIQUETAS_NIVEL_AGUA: dict[str, str] = {
+    "no_se_cruza_a_pie": "No se cruza a pie",
+    "cubre_el_cordon": "Cubre el cordón",
+    "pasa_el_tobillo": "Pasa el tobillo",
+    "no_pasa_un_auto": "No pasa un auto",
+}
+
+SEVERIDAD_NIVEL_AGUA: dict[str, int] = {
+    "no_se_cruza_a_pie": 1,
+    "cubre_el_cordon": 2,
+    "pasa_el_tobillo": 3,
+    "no_pasa_un_auto": 4,
+}
+
 BOUNDS_AMERICA = {
     "min_lat": -35.53,
     "max_lat": -35.45,
@@ -462,6 +486,7 @@ def init_db() -> None:
                 lon REAL NOT NULL,
                 coords_json TEXT NOT NULL,
                 autor TEXT NOT NULL,
+                nivel_agua TEXT NOT NULL DEFAULT 'cubre_el_cordon',
                 expira_ms {bigint_type} NOT NULL,
                 max_expira_ms {bigint_type} DEFAULT 0
             )
@@ -470,10 +495,13 @@ def init_db() -> None:
 
         if USE_POSTGRES:
             db.execute("ALTER TABLE anegamientos_activos ADD COLUMN IF NOT EXISTS max_expira_ms BIGINT DEFAULT 0")
+            db.execute("ALTER TABLE anegamientos_activos ADD COLUMN IF NOT EXISTS nivel_agua TEXT NOT NULL DEFAULT 'cubre_el_cordon'")
         else:
             cols_a = [r["name"] for r in db.execute("PRAGMA table_info(anegamientos_activos)").fetchall()]
             if "max_expira_ms" not in cols_a:
                 db.execute("ALTER TABLE anegamientos_activos ADD COLUMN max_expira_ms INTEGER DEFAULT 0")
+            if "nivel_agua" not in cols_a:
+                db.execute("ALTER TABLE anegamientos_activos ADD COLUMN nivel_agua TEXT NOT NULL DEFAULT 'cubre_el_cordon'")
 
         db.execute(
             f"""
@@ -491,7 +519,43 @@ def init_db() -> None:
                 id {pk_auto},
                 arista_id TEXT NOT NULL,
                 email TEXT NOT NULL,
+                lat REAL DEFAULT 0.0,
+                lon REAL DEFAULT 0.0,
+                direccion TEXT DEFAULT '',
+                nivel_agua TEXT NOT NULL DEFAULT 'cubre_el_cordon',
                 timestamp_ms {bigint_type} NOT NULL
+            )
+            """
+        )
+
+        if USE_POSTGRES:
+            db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION DEFAULT 0.0")
+            db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION DEFAULT 0.0")
+            db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN IF NOT EXISTS direccion TEXT DEFAULT ''")
+            db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN IF NOT EXISTS nivel_agua TEXT NOT NULL DEFAULT 'cubre_el_cordon'")
+        else:
+            cols_e = [r["name"] for r in db.execute("PRAGMA table_info(anegamientos_eventos)").fetchall()]
+            if "lat" not in cols_e:
+                db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN lat REAL DEFAULT 0.0")
+            if "lon" not in cols_e:
+                db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN lon REAL DEFAULT 0.0")
+            if "direccion" not in cols_e:
+                db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN direccion TEXT DEFAULT ''")
+            if "nivel_agua" not in cols_e:
+                db.execute("ALTER TABLE anegamientos_eventos ADD COLUMN nivel_agua TEXT NOT NULL DEFAULT 'cubre_el_cordon'")
+
+        db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS storm_events (
+                id {pk_auto},
+                nombre TEXT NOT NULL,
+                lluvia_mm REAL NOT NULL DEFAULT 0.0,
+                predijo_probable INTEGER NOT NULL DEFAULT 0,
+                inundo_real INTEGER NOT NULL DEFAULT 0,
+                reportes_vecinos INTEGER NOT NULL DEFAULT 0,
+                reportes_confirmados INTEGER NOT NULL DEFAULT 0,
+                iniciado_ms {bigint_type} NOT NULL,
+                finalizado_ms {bigint_type} DEFAULT 0
             )
             """
         )
@@ -527,6 +591,72 @@ def init_db() -> None:
         )
 
 
+def distancia_metros(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r_tierra = 6_371_000.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r_tierra * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def _normalizar_calle(calle: Optional[str]) -> str:
+    if not calle:
+        return ""
+    return " ".join(calle.strip().lower().split())
+
+
+def calcular_confirmacion_anegamiento(
+    db: DBAdapter,
+    *,
+    arista_id: str,
+    direccion: str,
+    lat: float,
+    lon: float,
+    ahora_ms: int,
+) -> tuple[str, int]:
+    """
+    Devuelve (estado, cantidad_vecinos_distintos) dentro de la ventana activa de 30 min.
+    Requiere >= 2 usuarios distintos dentro de 15 m o en la misma calle para 'confirmado'.
+    """
+    cutoff_ms = ahora_ms - DURACION_ANEGAMIENTO_MS
+    rows = db.execute(
+        """
+        SELECT email, lat, lon, direccion, arista_id
+        FROM anegamientos_eventos
+        WHERE timestamp_ms >= ?
+        """,
+        (cutoff_ms,),
+    ).fetchall()
+
+    calle_target = _normalizar_calle(direccion or ARISTAS_VALIDAS.get(arista_id, {}).get("n"))
+    usuarios_distintos: set[str] = set()
+
+    for r in rows:
+        email = str(r["email"] or "").strip().lower()
+        if not email:
+            continue
+        r_lat = float(r["lat"] or 0.0)
+        r_lon = float(r["lon"] or 0.0)
+        r_calle = _normalizar_calle(r["direccion"] or ARISTAS_VALIDAS.get(str(r["arista_id"] or ""), {}).get("n"))
+
+        misma_calle = bool(calle_target and r_calle and calle_target == r_calle)
+        cerca_15m = (
+            r_lat != 0.0
+            and r_lon != 0.0
+            and distancia_metros(lat, lon, r_lat, r_lon) <= RADIO_CONFIRMACION_METROS
+        )
+        misma_arista = str(r["arista_id"] or "") == arista_id
+
+        if misma_arista or misma_calle or cerca_15m:
+            usuarios_distintos.add(email)
+
+    count = len(usuarios_distintos)
+    estado = "confirmado" if count >= MIN_VECINOS_CONFIRMACION else "sin_confirmar"
+    return estado, count
+
+
 def registrar_log_reporte(
     db: DBAdapter,
     tipo: str,
@@ -559,6 +689,36 @@ def limpiar_texto(valor: str, max_len: int = 80) -> str:
     sin_tags = re.sub(r"<[^>]*>", "", valor or "")
     limpio = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", "", sin_tags).strip()
     return limpio[:max_len]
+
+
+def calcular_sombra_y_frescura_unificada(
+    *,
+    az_deg: float,
+    solar_alt_deg: float,
+    base_shade: float,
+    heat_retention: float,
+    is_rural: bool = False,
+) -> dict[str, float]:
+    """Fórmula unificada de sombra y frescura compartida con shared/shared_vectors.json."""
+    _ = az_deg
+    if solar_alt_deg <= 0.0:
+        shade = 0.0
+    elif is_rural:
+        shade = 0.05
+    else:
+        if solar_alt_deg < 25.0:
+            low_sun_factor = max(0.25, min(1.0, solar_alt_deg / 25.0))
+            effective_factor = 0.7 + 0.3 * low_sun_factor
+        else:
+            effective_factor = 1.0
+        shade = max(0.0, min(1.0, base_shade * effective_factor))
+
+    clean_heat = max(0.0, min(1.0, heat_retention))
+    freshness = max(0.0, min(1.0, 0.7 * shade + 0.3 * (1.0 - clean_heat)))
+    return {
+        "shade": round(shade, 4),
+        "freshness": round(freshness, 4),
+    }
 
 
 def calcular_geometria_solar_america(dt_local: datetime) -> tuple[float, float]:
@@ -725,6 +885,7 @@ class ReporteAguaIn(BaseModel):
     direccion: str = Field(..., min_length=1, max_length=80)
     lat: float
     lon: float
+    nivel_agua: NivelAgua = "cubre_el_cordon"
     coords_arista: Optional[list[list[float]]] = None
 
     @field_validator("arista_id")
@@ -808,6 +969,32 @@ class FeedbackVecinoIn(BaseModel):
         return limpio
 
 
+class StormEventIn(BaseModel):
+    nombre: str = Field(..., min_length=2, max_length=160)
+    lluvia_mm: float = Field(..., ge=0.0)
+    predijo_probable: bool
+    inundo_real: bool
+    reportes_vecinos: int = Field(default=0, ge=0)
+    reportes_confirmados: int = Field(default=0, ge=0)
+
+    @field_validator("nombre")
+    @classmethod
+    def validar_nombre(cls, v: str) -> str:
+        limpio = limpiar_texto(v, 160)
+        if not limpio:
+            raise ValueError("Ingresá un nombre para la tormenta.")
+        return limpio
+
+
+class StormEventUpdateIn(BaseModel):
+    lluvia_mm: Optional[float] = Field(default=None, ge=0.0)
+    predijo_probable: Optional[bool] = None
+    inundo_real: Optional[bool] = None
+    reportes_vecinos: Optional[int] = Field(default=None, ge=0)
+    reportes_confirmados: Optional[int] = Field(default=None, ge=0)
+    finalizada: Optional[bool] = None
+
+
 def obtener_ip_cliente(request: Request) -> str:
     xff = request.headers.get("X-Forwarded-For", "").strip()
     if LOG_PROXY_IPS:
@@ -843,7 +1030,7 @@ app.add_middleware(
     allow_origins=ORIGENES_PERMITIDOS,
     allow_origin_regex=r"^https://[a-z0-9-]+\.sendaverde\.pages\.dev$",
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -1168,7 +1355,6 @@ def login_vecino(request: Request, payload: LoginVecinoIn):
                 detail="Demasiados intentos fallidos. Esperá unos minutos antes de volver a intentar.",
             )
 
-        # Si el bloqueo temporal ya venció, reiniciamos el contador para evitar reactivación con 1 fallo
         if row and bloqueo_actual > 0 and bloqueo_actual <= ahora_ms:
             db.execute(
                 "UPDATE usuarios SET login_fallos = 0, login_bloqueo_ms = 0 WHERE email = ?",
@@ -1188,7 +1374,6 @@ def login_vecino(request: Request, payload: LoginVecinoIn):
                 ).fetchone()
                 fallos = int(actualizado["login_fallos"] or 1) if actualizado else 1
                 if fallos >= UMBRAL_BACKOFF_LOGIN:
-                    # Backoff progresivo: 1 min, 2 min, 4 min, 8 min, tope 15 min
                     minutos_espera = min(15, 2 ** (fallos - UMBRAL_BACKOFF_LOGIN))
                     bloqueo = ahora_ms + (minutos_espera * 60 * 1000)
                     db.execute(
@@ -1266,6 +1451,154 @@ def enviar_feedback_vecino(
     return {"ok": True}
 
 
+@app.get("/api/storms")
+@limiter.limit("30/minute")
+def listar_tormentas(request: Request):
+    with get_db() as db:
+        rows = db.execute("SELECT * FROM storm_events ORDER BY iniciado_ms DESC LIMIT 100").fetchall()
+    return {
+        "storms": [
+            {
+                "id": r["id"],
+                "nombre": r["nombre"],
+                "lluvia_mm": float(r["lluvia_mm"] or 0.0),
+                "predijo_probable": bool(int(r["predijo_probable"] or 0)),
+                "inundo_real": bool(int(r["inundo_real"] or 0)),
+                "reportes_vecinos": int(r["reportes_vecinos"] or 0),
+                "reportes_confirmados": int(r["reportes_confirmados"] or 0),
+                "iniciado_ms": int(r["iniciado_ms"] or 0),
+                "finalizado_ms": int(r["finalizado_ms"] or 0),
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.post("/api/storms", status_code=status.HTTP_201_CREATED)
+@limiter.limit("10/minute")
+def crear_tormenta(
+    request: Request,
+    payload: StormEventIn,
+    usuario: dict = Depends(exigir_vecino_autenticado),
+):
+    ahora_ms = int(time.time() * 1000)
+    with get_db() as db:
+        cur = db.execute(
+            """
+            INSERT INTO storm_events (
+                nombre, lluvia_mm, predijo_probable, inundo_real,
+                reportes_vecinos, reportes_confirmados, iniciado_ms, finalizado_ms
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                payload.nombre,
+                payload.lluvia_mm,
+                1 if payload.predijo_probable else 0,
+                1 if payload.inundo_real else 0,
+                payload.reportes_vecinos,
+                payload.reportes_confirmados,
+                ahora_ms,
+            ),
+        )
+        registrar_log_reporte(
+            db,
+            "TORMENTA_REGISTRO",
+            payload.nombre,
+            payload.nombre,
+            f"lluvia={payload.lluvia_mm}mm, predijo_probable={payload.predijo_probable}, inundo={payload.inundo_real}",
+            usuario,
+            ahora_ms,
+        )
+        storm_id = getattr(cur, "lastrowid", None)
+    return {"ok": True, "id": storm_id, "nombre": payload.nombre}
+
+
+@app.patch("/api/storms/{storm_id}")
+@limiter.limit("15/minute")
+def actualizar_tormenta(
+    request: Request,
+    storm_id: int,
+    payload: StormEventUpdateIn,
+    usuario: dict = Depends(exigir_vecino_autenticado),
+):
+    ahora_ms = int(time.time() * 1000)
+    with get_db() as db:
+        row = db.execute("SELECT * FROM storm_events WHERE id = ?", (storm_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tormenta no encontrada.")
+
+        lluvia_mm = payload.lluvia_mm if payload.lluvia_mm is not None else float(row["lluvia_mm"] or 0.0)
+        predijo = (
+            (1 if payload.predijo_probable else 0)
+            if payload.predijo_probable is not None
+            else int(row["predijo_probable"] or 0)
+        )
+        inundo = (
+            (1 if payload.inundo_real else 0)
+            if payload.inundo_real is not None
+            else int(row["inundo_real"] or 0)
+        )
+        rep_vec = (
+            payload.reportes_vecinos
+            if payload.reportes_vecinos is not None
+            else int(row["reportes_vecinos"] or 0)
+        )
+        rep_conf = (
+            payload.reportes_confirmados
+            if payload.reportes_confirmados is not None
+            else int(row["reportes_confirmados"] or 0)
+        )
+        fin_ms = (
+            ahora_ms
+            if payload.finalizada
+            else int(row["finalizado_ms"] or 0)
+        )
+
+        db.execute(
+            """
+            UPDATE storm_events
+            SET lluvia_mm = ?, predijo_probable = ?, inundo_real = ?,
+                reportes_vecinos = ?, reportes_confirmados = ?, finalizado_ms = ?
+            WHERE id = ?
+            """,
+            (lluvia_mm, predijo, inundo, rep_vec, rep_conf, fin_ms, storm_id),
+        )
+        registrar_log_reporte(
+            db,
+            "TORMENTA_ACTUALIZADA",
+            str(storm_id),
+            row["nombre"],
+            f"lluvia={lluvia_mm}mm, predijo={bool(predijo)}, inundo={bool(inundo)}",
+            usuario,
+            ahora_ms,
+        )
+
+    return {"ok": True, "id": storm_id}
+
+
+@app.get("/api/storms/summary")
+@limiter.limit("30/minute")
+def resumen_tormentas(request: Request):
+    with get_db() as db:
+        rows = db.execute("SELECT * FROM storm_events ORDER BY iniciado_ms DESC").fetchall()
+
+    predichas_probables = [r for r in rows if int(r["predijo_probable"] or 0) == 1]
+    aciertos_inundacion = [r for r in predichas_probables if int(r["inundo_real"] or 0) == 1]
+    tasa_veracidad = (
+        round(len(aciertos_inundacion) / len(predichas_probables), 4)
+        if predichas_probables
+        else None
+    )
+
+    return {
+        "total_tormentas": len(rows),
+        "predichas_probables": len(predichas_probables),
+        "inundadas_cuando_predijo_probable": len(aciertos_inundacion),
+        "tasa_veracidad_observada": tasa_veracidad,
+    }
+
+
 @app.get("/api/alerta-smn")
 @limiter.limit("30/minute")
 def proxy_alerta_smn(request: Request):
@@ -1321,39 +1654,52 @@ def obtener_estado(request: Request):
         ).fetchall()
         clima_rows = db.execute("SELECT comercio_id, estado FROM reportes_clima").fetchall()
         agua_rows = db.execute(
-            "SELECT arista_id, direccion, lat, lon, coords_json, expira_ms FROM anegamientos_activos WHERE expira_ms > ?",
+            "SELECT arista_id, direccion, lat, lon, coords_json, nivel_agua, expira_ms FROM anegamientos_activos WHERE expira_ms > ?",
             (ahora_ms,),
         ).fetchall()
         hist_rows = db.execute("SELECT arista_id, conteo FROM anegamientos_historial").fetchall()
 
-    reportes_vecinos = {r["arista_id"]: r["valor"] for r in sombra_rows}
-    reportes_sombra_meta = {
-        r["arista_id"]: {
-            "valor": r["valor"],
-            "hora": r["hora_reporte"] or "",
-            "elevacion": r["elevacion_solar"] if r["elevacion_solar"] is not None else 45.0,
-        }
-        for r in sombra_rows
-    }
-    reportes_clima = {r["comercio_id"]: r["estado"] for r in clima_rows}
-    historial = {r["arista_id"]: r["conteo"] for r in hist_rows}
-
-    activos = []
-    for r in agua_rows:
-        try:
-            coords = json.loads(r["coords_json"])
-        except Exception:
-            coords = []
-        activos.append(
-            {
-                "aristaId": r["arista_id"],
-                "direccion": r["direccion"],
-                "lat": r["lat"],
-                "lon": r["lon"],
-                "coordsArista": coords,
-                "expira": r["expira_ms"],
+        reportes_vecinos = {r["arista_id"]: r["valor"] for r in sombra_rows}
+        reportes_sombra_meta = {
+            r["arista_id"]: {
+                "valor": r["valor"],
+                "hora": r["hora_reporte"] or "",
+                "elevacion": r["elevacion_solar"] if r["elevacion_solar"] is not None else 45.0,
             }
-        )
+            for r in sombra_rows
+        }
+        reportes_clima = {r["comercio_id"]: r["estado"] for r in clima_rows}
+        historial = {r["arista_id"]: r["conteo"] for r in hist_rows}
+
+        activos = []
+        for r in agua_rows:
+            try:
+                coords = json.loads(r["coords_json"])
+            except Exception:
+                coords = []
+            nivel = r["nivel_agua"] if r["nivel_agua"] in ETIQUETAS_NIVEL_AGUA else "cubre_el_cordon"
+            estado_conf, n_vecinos = calcular_confirmacion_anegamiento(
+                db,
+                arista_id=r["arista_id"],
+                direccion=r["direccion"],
+                lat=float(r["lat"]),
+                lon=float(r["lon"]),
+                ahora_ms=ahora_ms,
+            )
+            activos.append(
+                {
+                    "aristaId": r["arista_id"],
+                    "direccion": r["direccion"],
+                    "lat": r["lat"],
+                    "lon": r["lon"],
+                    "coordsArista": coords,
+                    "nivelAgua": nivel,
+                    "nivelAguaLabel": ETIQUETAS_NIVEL_AGUA[nivel],
+                    "estadoConfirmacion": estado_conf,
+                    "confirmaciones": n_vecinos,
+                    "expira": r["expira_ms"],
+                }
+            )
 
     return {
         "reportesVecinos": reportes_vecinos,
@@ -1398,14 +1744,17 @@ def reportar_agua(
 
         db.execute(
             """
-            INSERT INTO anegamientos_activos (arista_id, direccion, lat, lon, coords_json, autor, expira_ms, max_expira_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO anegamientos_activos (
+                arista_id, direccion, lat, lon, coords_json, autor, nivel_agua, expira_ms, max_expira_ms
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(arista_id) DO UPDATE SET
                 direccion = excluded.direccion,
                 lat = excluded.lat,
                 lon = excluded.lon,
                 coords_json = excluded.coords_json,
                 autor = excluded.autor,
+                nivel_agua = excluded.nivel_agua,
                 expira_ms = excluded.expira_ms,
                 max_expira_ms = excluded.max_expira_ms
             """,
@@ -1416,9 +1765,35 @@ def reportar_agua(
                 payload.lon,
                 json.dumps(coords_seguras),
                 usuario["username"],
+                payload.nivel_agua,
                 expira_final,
                 max_expira_final,
             ),
+        )
+
+        db.execute(
+            """
+            INSERT INTO anegamientos_eventos (arista_id, email, lat, lon, direccion, nivel_agua, timestamp_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.arista_id,
+                usuario["email"],
+                payload.lat,
+                payload.lon,
+                payload.direccion,
+                payload.nivel_agua,
+                ahora_ms,
+            ),
+        )
+
+        estado_conf, n_vecinos = calcular_confirmacion_anegamiento(
+            db,
+            arista_id=payload.arista_id,
+            direccion=payload.direccion,
+            lat=payload.lat,
+            lon=payload.lon,
+            ahora_ms=ahora_ms,
         )
 
         if not episodio_ya_activo:
@@ -1432,18 +1807,10 @@ def reportar_agua(
                     "INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms) VALUES (?, 1, ?)",
                     (payload.arista_id, ahora_ms),
                 )
-                db.execute(
-                    "INSERT INTO anegamientos_eventos (arista_id, email, timestamp_ms) VALUES (?, ?, ?)",
-                    (payload.arista_id, usuario["email"], ahora_ms),
-                )
             elif (ahora_ms - int(hist_row["ultimo_evento_ms"] or 0)) >= VENTANA_DEDUP_HISTORIAL_MS:
                 db.execute(
                     "UPDATE anegamientos_historial SET conteo = conteo + 1, ultimo_evento_ms = ? WHERE arista_id = ?",
                     (ahora_ms, payload.arista_id),
-                )
-                db.execute(
-                    "INSERT INTO anegamientos_eventos (arista_id, email, timestamp_ms) VALUES (?, ?, ?)",
-                    (payload.arista_id, usuario["email"], ahora_ms),
                 )
 
         registrar_log_reporte(
@@ -1451,12 +1818,19 @@ def reportar_agua(
             "ANEGAMIENTO_NUEVO",
             payload.arista_id,
             payload.direccion,
-            f"Calle anegada reportada ({payload.lat}, {payload.lon})",
+            f"Nivel: {ETIQUETAS_NIVEL_AGUA[payload.nivel_agua]} · Estado: {estado_conf} ({n_vecinos} vecinos)",
             usuario,
             ahora_ms,
         )
 
-    return {"ok": True, "expira": expira_final}
+    return {
+        "ok": True,
+        "expira": expira_final,
+        "nivelAgua": payload.nivel_agua,
+        "nivelAguaLabel": ETIQUETAS_NIVEL_AGUA[payload.nivel_agua],
+        "estadoConfirmacion": estado_conf,
+        "confirmaciones": n_vecinos,
+    }
 
 
 @app.post("/api/anegamientos/{arista_id}/confirmar")
@@ -1472,7 +1846,7 @@ def confirmar_anegamiento(
     ahora_ms = int(time.time() * 1000)
     with get_db() as db:
         row_act = db.execute(
-            "SELECT direccion, autor, expira_ms, max_expira_ms FROM anegamientos_activos WHERE arista_id = ?",
+            "SELECT direccion, lat, lon, nivel_agua, autor, expira_ms, max_expira_ms FROM anegamientos_activos WHERE arista_id = ?",
             (arista_id,),
         ).fetchone()
         if not row_act or int(row_act["expira_ms"] or 0) <= ahora_ms:
@@ -1499,17 +1873,46 @@ def confirmar_anegamiento(
             "UPDATE anegamientos_activos SET expira_ms = ?, autor = ? WHERE arista_id = ?",
             (nuevo_expira, usuario["username"], arista_id),
         )
+        db.execute(
+            """
+            INSERT INTO anegamientos_eventos (arista_id, email, lat, lon, direccion, nivel_agua, timestamp_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                arista_id,
+                usuario["email"],
+                float(row_act["lat"] or 0.0),
+                float(row_act["lon"] or 0.0),
+                row_act["direccion"],
+                row_act["nivel_agua"] or "cubre_el_cordon",
+                ahora_ms,
+            ),
+        )
+
+        estado_conf, n_vecinos = calcular_confirmacion_anegamiento(
+            db,
+            arista_id=arista_id,
+            direccion=row_act["direccion"],
+            lat=float(row_act["lat"] or 0.0),
+            lon=float(row_act["lon"] or 0.0),
+            ahora_ms=ahora_ms,
+        )
 
         registrar_log_reporte(
             db,
             "ANEGAMIENTO_CONFIRMADO",
             arista_id,
             row_act["direccion"],
-            "Reconfirmado (+30 min, sujeto a tope de 3 h)",
+            f"Reconfirmado (+30 min) · Estado: {estado_conf} ({n_vecinos} vecinos)",
             usuario,
             ahora_ms,
         )
-    return {"ok": True, "expira": nuevo_expira}
+    return {
+        "ok": True,
+        "expira": nuevo_expira,
+        "estadoConfirmacion": estado_conf,
+        "confirmaciones": n_vecinos,
+    }
 
 
 @app.post("/api/anegamientos/{arista_id}/bajo")
