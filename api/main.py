@@ -54,8 +54,10 @@ ADMIN_KEY = os.getenv("SENDAVERDE_ADMIN_KEY", "").strip()
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
 TOKEN_TTL_SEC = 30 * 24 * 3600  # 30 días
 OTP_TTL_MS = 15 * 60 * 1000     # 15 minutos
+MAX_OTP_INTENTOS = 5
+PBKDF2_ITERATIONS = 600_000
 DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
-VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000  # 6 horas por usuario/cuadra
+VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000  # 6 horas por cuadra
 BOUNDS_AMERICA = {
     "min_lat": -35.53,
     "max_lat": -35.45,
@@ -84,7 +86,9 @@ def obtener_clave_secreta() -> bytes:
     return nueva
 
 
-SECRET_KEY = obtener_clave_secreta()
+MASTER_SECRET = obtener_clave_secreta()
+OTP_SECRET_KEY = hmac.new(MASTER_SECRET, b"sendaverde:otp:v1", hashlib.sha256).digest()
+JWT_SECRET_KEY = hmac.new(MASTER_SECRET, b"sendaverde:jwt:v1", hashlib.sha256).digest()
 
 
 class DBAdapter:
@@ -137,7 +141,7 @@ def get_db():
 
 def hashear_password(password: str, salt_hex: Optional[str] = None) -> tuple[str, str]:
     salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
     return dk.hex(), salt.hex()
 
 
@@ -148,7 +152,7 @@ def verificar_password(password: str, hash_guardado: str, salt_hex: str) -> bool
 
 def hashear_otp(email: str, codigo: str) -> str:
     msg = f"{email.lower()}:{codigo}".encode("utf-8")
-    return hmac.new(SECRET_KEY, msg, hashlib.sha256).hexdigest()
+    return hmac.new(OTP_SECRET_KEY, msg, hashlib.sha256).hexdigest()
 
 
 def construir_html_otp(username: str, codigo: str) -> str:
@@ -194,7 +198,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 "accept": "application/json",
                 "api-key": BREVO_API_KEY,
                 "content-type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.8",
+                "User-Agent": "SendaVerdeAmerica/1.9",
             },
         )
 
@@ -257,7 +261,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
             headers={
                 "Authorization": f"Bearer {RESEND_API_KEY}",
                 "Content-Type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.8",
+                "User-Agent": "SendaVerdeAmerica/1.9",
             },
         )
 
@@ -292,7 +296,7 @@ def crear_token_vecino(email: str, username: str) -> str:
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    sig = hmac.new(SECRET_KEY, b64.encode("ascii"), hashlib.sha256).hexdigest()
+    sig = hmac.new(JWT_SECRET_KEY, b64.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{b64}.{sig}"
 
 
@@ -302,7 +306,7 @@ def verificar_token_vecino(token: str) -> Optional[dict]:
         if len(parts) != 2:
             return None
         b64, sig = parts
-        expected_sig = hmac.new(SECRET_KEY, b64.encode("ascii"), hashlib.sha256).hexdigest()
+        expected_sig = hmac.new(JWT_SECRET_KEY, b64.encode("ascii"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected_sig):
             return None
         padding = "=" * (-len(b64) % 4)
@@ -362,10 +366,18 @@ def init_db() -> None:
                 verificado INTEGER NOT NULL DEFAULT 0,
                 otp_hash TEXT DEFAULT '',
                 otp_expira_ms {bigint_type} DEFAULT 0,
+                otp_intentos INTEGER NOT NULL DEFAULT 0,
                 creado_ms {bigint_type} NOT NULL
             )
             """
         )
+
+        if USE_POSTGRES:
+            db.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS otp_intentos INTEGER NOT NULL DEFAULT 0")
+        else:
+            cols = [r["name"] for r in db.execute("PRAGMA table_info(usuarios)").fetchall()]
+            if "otp_intentos" not in cols:
+                db.execute("ALTER TABLE usuarios ADD COLUMN otp_intentos INTEGER NOT NULL DEFAULT 0")
 
         db.execute(
             f"""
@@ -386,11 +398,19 @@ def init_db() -> None:
                 arista_id TEXT NOT NULL,
                 email TEXT NOT NULL,
                 copa_base REAL NOT NULL,
+                peso_voto REAL NOT NULL DEFAULT 1.0,
                 actualizado_ms {bigint_type} NOT NULL,
                 PRIMARY KEY (arista_id, email)
             )
             """
         )
+
+        if USE_POSTGRES:
+            db.execute("ALTER TABLE votos_sombra_vecinos ADD COLUMN IF NOT EXISTS peso_voto REAL NOT NULL DEFAULT 1.0")
+        else:
+            cols_v = [r["name"] for r in db.execute("PRAGMA table_info(votos_sombra_vecinos)").fetchall()]
+            if "peso_voto" not in cols_v:
+                db.execute("ALTER TABLE votos_sombra_vecinos ADD COLUMN peso_voto REAL NOT NULL DEFAULT 1.0")
 
         db.execute(
             f"""
@@ -493,41 +513,71 @@ def limpiar_texto(valor: str, max_len: int = 80) -> str:
 
 
 def calcular_geometria_solar_america(dt_local: datetime) -> tuple[float, float]:
-    hora_decimal = dt_local.hour + dt_local.minute / 60.0
+    hora_decimal = dt_local.hour + dt_local.minute / 60.0 + dt_local.second / 3600.0
     dia_anio = dt_local.timetuple().tm_yday
-    declinacion = 23.44 * math.sin(((2 * math.pi) / 365.0) * (dia_anio - 81))
-    angulo_horario = (hora_decimal - 12.2) * 15.0
+
+    b_rad = (2.0 * math.pi / 365.0) * (dia_anio - 81)
+    eot_min = 9.87 * math.sin(2.0 * b_rad) - 7.53 * math.cos(b_rad) - 1.5 * math.sin(b_rad)
+    declinacion = 23.44 * math.sin(b_rad)
+
+    mediodia_solar = 13.20 - (eot_min / 60.0)
+    angulo_horario = (hora_decimal - mediodia_solar) * 15.0
+
     lat_rad = math.radians(-35.4889)
     dec_rad = math.radians(declinacion)
     ha_rad = math.radians(angulo_horario)
 
     sin_elev = (
         math.sin(lat_rad) * math.sin(dec_rad)
-        + math.cos(lat_rad) * Math.cos(dec_rad) * Math.cos(ha_rad)
+        + math.cos(lat_rad) * math.cos(dec_rad) * math.cos(ha_rad)
     )
     sin_elev = max(-1.0, min(1.0, sin_elev))
     elevacion = max(0.0, math.degrees(math.asin(sin_elev)))
-    azimut = (180.0 + angulo_horario + 360.0) % 360.0
+
+    if elevacion > 0.1:
+        cos_az = (math.sin(dec_rad) - math.sin(lat_rad) * sin_elev) / (
+            math.cos(lat_rad) * math.cos(math.radians(elevacion))
+        )
+        cos_az = max(-1.0, min(1.0, cos_az))
+        azimut = math.degrees(math.acos(cos_az))
+        if angulo_horario > 0:
+            azimut = 360.0 - azimut
+    else:
+        azimut = 90.0 if angulo_horario < 0 else 270.0
+
     return elevacion, azimut
 
 
-def despejar_densidad_copa_base(sombra_percibida: float, azimut_calle: float, dt_local: datetime) -> tuple[float, float]:
+def despejar_densidad_copa_base(
+    sombra_percibida: float, azimut_calle: float, dt_local: datetime
+) -> tuple[float, float, float]:
+    """Devuelve (copa_base, elevacion_solar, peso_observacion)."""
     elevacion, azimut_sol = calcular_geometria_solar_america(dt_local)
-    if elevacion <= 4.0:
-        return round(max(0.05, min(0.95, sombra_percibida)), 2), round(elevacion, 1)
+    s_obj = max(0.05, min(0.95, sombra_percibida))
 
-    elev_rad = math.radians(max(8.0, elevacion))
-    diff_ang = abs(((azimut_sol - azimut_calle + 180.0) % 180.0) - 90.0)
-    factor_perp = math.sin(math.radians(diff_ang))
+    if elevacion < 10.0:
+        peso = 0.25 if elevacion >= 4.0 else 0.10
+        return round(s_obj, 2), round(elevacion, 1), peso
 
-    copa = max(0.05, min(0.95, sombra_percibida))
-    for _ in range(6):
-        altura_copa = 3.0 + copa * 9.0
+    elev_rad = math.radians(elevacion)
+    factor_perp = abs(math.sin(math.radians(azimut_sol - azimut_calle)))
+
+    def sombra_modelada(c: float) -> float:
+        altura_copa = 3.0 + c * 9.0
         longitud_sombra = altura_copa / math.tan(elev_rad)
-        bono = min(0.24, (longitud_sombra / 22.0) * factor_perp * copa)
-        copa = max(0.05, min(0.95, sombra_percibida - bono))
+        bono = min(0.24, (longitud_sombra / 22.0) * factor_perp * c)
+        return c + bono
 
-    return round(copa, 2), round(elevacion, 1)
+    lo, hi = 0.05, 0.95
+    for _ in range(20):
+        mid = 0.5 * (lo + hi)
+        if sombra_modelada(mid) < s_obj:
+            lo = mid
+        else:
+            hi = mid
+
+    copa = 0.5 * (lo + hi)
+    return round(copa, 2), round(elevacion, 1), 1.0
 
 
 def exigir_vecino_autenticado(authorization: Optional[str] = Header(default=None)) -> dict:
@@ -707,7 +757,7 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.8.0",
+    version="1.9.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -810,7 +860,7 @@ def ver_logs_auditoria(
             {
                 "arista_id": r["arista_id"],
                 "calle": ARISTAS_VALIDAS.get(r["arista_id"], {}).get("n", r["arista_id"]),
-                "reportes_acumulados": r["conteo"],
+                "episodios_acumulados": r["conteo"],
                 "clasificacion": "Propensa a anegamientos (confirmada)" if r["conteo"] >= 3 else "En observacion",
             }
             for r in db.execute(
@@ -861,15 +911,16 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 
         db.execute(
             """
-            INSERT INTO usuarios (email, username, password_hash, salt, verificado, otp_hash, otp_expira_ms, creado_ms)
-            VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+            INSERT INTO usuarios (email, username, password_hash, salt, verificado, otp_hash, otp_expira_ms, otp_intentos, creado_ms)
+            VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?)
             ON CONFLICT(email) DO UPDATE SET
                 username = excluded.username,
                 password_hash = excluded.password_hash,
                 salt = excluded.salt,
                 verificado = 0,
                 otp_hash = excluded.otp_hash,
-                otp_expira_ms = excluded.otp_expira_ms
+                otp_expira_ms = excluded.otp_expira_ms,
+                otp_intentos = 0
             """,
             (payload.email, payload.username, pwd_hash, salt_hex, otp_hash, otp_expira, ahora_ms),
         )
@@ -888,7 +939,7 @@ def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
     ahora_ms = int(time.time() * 1000)
     with get_db() as db:
         row = db.execute(
-            "SELECT email, username, verificado, otp_hash, otp_expira_ms FROM usuarios WHERE email = ?",
+            "SELECT email, username, verificado, otp_hash, otp_expira_ms, otp_intentos FROM usuarios WHERE email = ?",
             (payload.email,),
         ).fetchone()
         if not row:
@@ -898,6 +949,13 @@ def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
             usr = row["username"] or payload.email.split("@")[0]
             return {"ok": True, "email": payload.email, "username": usr, "token": crear_token_vecino(payload.email, usr)}
 
+        intentos = int(row["otp_intentos"] or 0)
+        if intentos >= MAX_OTP_INTENTOS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Superaste el límite de intentos. Tocá 'Reenviar código' para generar uno nuevo.",
+            )
+
         if int(row["otp_expira_ms"] or 0) < ahora_ms:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -906,6 +964,17 @@ def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
 
         esperado = hashear_otp(payload.email, payload.codigo)
         if not hmac.compare_digest(esperado, row["otp_hash"] or ""):
+            nuevos_intentos = intentos + 1
+            if nuevos_intentos >= MAX_OTP_INTENTOS:
+                db.execute(
+                    "UPDATE usuarios SET otp_intentos = ?, otp_hash = '', otp_expira_ms = 0 WHERE email = ?",
+                    (nuevos_intentos, payload.email),
+                )
+            else:
+                db.execute(
+                    "UPDATE usuarios SET otp_intentos = ? WHERE email = ?",
+                    (nuevos_intentos, payload.email),
+                )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Código incorrecto. Revisá tu correo.",
@@ -913,7 +982,7 @@ def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
 
         usr = row["username"] or payload.email.split("@")[0]
         db.execute(
-            "UPDATE usuarios SET verificado = 1, otp_hash = '', otp_expira_ms = 0 WHERE email = ?",
+            "UPDATE usuarios SET verificado = 1, otp_hash = '', otp_expira_ms = 0, otp_intentos = 0 WHERE email = ?",
             (payload.email,),
         )
 
@@ -942,7 +1011,7 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
         usr = row["username"] or payload.email.split("@")[0]
         enviar_codigo_verificacion(payload.email, usr, codigo)
         db.execute(
-            "UPDATE usuarios SET otp_hash = ?, otp_expira_ms = ? WHERE email = ?",
+            "UPDATE usuarios SET otp_hash = ?, otp_expira_ms = ?, otp_intentos = 0 WHERE email = ?",
             (otp_hash, otp_expira, payload.email),
         )
 
@@ -1054,7 +1123,7 @@ def proxy_alerta_smn(request: Request):
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "SendaVerdeAmerica/1.8"},
+                headers={"User-Agent": "SendaVerdeAmerica/1.9"},
             )
             with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -1219,16 +1288,6 @@ def confirmar_anegamiento(
             (nuevo_expira, usuario["username"], arista_id),
         )
 
-        if row_act["autor"] != usuario["username"]:
-            db.execute(
-                """
-                INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms)
-                VALUES (?, 1, ?)
-                ON CONFLICT(arista_id) DO UPDATE SET conteo = conteo + 1
-                """,
-                (arista_id, ahora_ms),
-            )
-
         registrar_log_reporte(
             db,
             "ANEGAMIENTO_CONFIRMADO",
@@ -1319,30 +1378,32 @@ def reportar_sombra(
     copa_satelital_base = float(info_arista.get("s", 0.5))
     nombre_calle = info_arista.get("n", payload.arista_id)
 
-    copa_vecino, elevacion_actual = despejar_densidad_copa_base(
+    copa_vecino, elevacion_actual, peso_voto = despejar_densidad_copa_base(
         payload.valor, azimut_calle, dt_local
     )
 
     with get_db() as db:
         db.execute(
             """
-            INSERT INTO votos_sombra_vecinos (arista_id, email, copa_base, actualizado_ms)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO votos_sombra_vecinos (arista_id, email, copa_base, peso_voto, actualizado_ms)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(arista_id, email) DO UPDATE SET
                 copa_base = excluded.copa_base,
+                peso_voto = excluded.peso_voto,
                 actualizado_ms = excluded.actualizado_ms
             """,
-            (payload.arista_id, usuario["email"], copa_vecino, ahora_ms),
+            (payload.arista_id, usuario["email"], copa_vecino, peso_voto, ahora_ms),
         )
 
         votos = db.execute(
-            "SELECT copa_base FROM votos_sombra_vecinos WHERE arista_id = ?",
+            "SELECT copa_base, peso_voto FROM votos_sombra_vecinos WHERE arista_id = ?",
             (payload.arista_id,),
         ).fetchall()
 
         n_votos = len(votos)
-        suma_votos = sum(float(v["copa_base"]) for v in votos)
-        copa_consenso = round((copa_satelital_base * 1.5 + suma_votos) / (1.5 + n_votos), 2)
+        suma_pesos = sum(float(v["peso_voto"] or 1.0) for v in votos)
+        suma_ponderada = sum(float(v["copa_base"]) * float(v["peso_voto"] or 1.0) for v in votos)
+        copa_consenso = round((copa_satelital_base * 1.5 + suma_ponderada) / (1.5 + suma_pesos), 2)
 
         db.execute(
             """
@@ -1364,7 +1425,7 @@ def reportar_sombra(
             "SOMBRA_CUADRA",
             payload.arista_id,
             nombre_calle,
-            f"{etiqueta_sombra} (voto={copa_vecino}, consenso={copa_consenso}, n={n_votos})",
+            f"{etiqueta_sombra} (voto={copa_vecino}, w={peso_voto}, consenso={copa_consenso}, n={n_votos})",
             usuario,
             ahora_ms,
         )
