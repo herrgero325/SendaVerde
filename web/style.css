@@ -289,17 +289,27 @@ html, body {
   background: var(--bg-field);
 }
 
-/* --- CINTAS Y BANNERS --- */
-.cinta-salud,
-.banner-agua,
-.barra-paso-a-paso,
-.banner-seleccion-mapa {
+/* --- CONTENEDOR APILADO DE CINTAS Y BANNERS --- */
+.top-notices-stack {
   position: fixed;
+  top: 68px;
   left: 12px;
   right: 12px;
   max-width: 560px;
   margin: 0 auto;
   z-index: 1120;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.cinta-salud,
+.banner-agua,
+.barra-paso-a-paso,
+.banner-seleccion-mapa {
+  pointer-events: auto;
+  width: 100%;
   padding: 11px 16px;
   border-radius: 14px;
   font-size: 0.86rem;
@@ -308,7 +318,6 @@ html, body {
 }
 
 .cinta-salud {
-  top: 68px;
   background: #fef3c7;
   color: #78350f;
   border: 1.5px solid #d97706;
@@ -320,7 +329,6 @@ html, body {
 }
 
 .banner-agua {
-  top: 68px;
   background: #0369a1;
   color: #ffffff;
   border: 1.5px solid #38bdf8;
@@ -361,7 +369,6 @@ html, body {
 }
 
 .barra-paso-a-paso {
-  top: 68px;
   background: var(--accent-primary);
   color: #ffffff;
   display: flex;
@@ -388,7 +395,6 @@ html, body {
 }
 
 .banner-seleccion-mapa {
-  top: 68px;
   background: var(--bg-panel);
   border: 2px solid var(--accent-secondary);
   display: flex;
@@ -726,6 +732,18 @@ body.tema-noche .sos-item {
   font-size: 0.82rem;
   font-weight: 700;
   cursor: pointer;
+}
+
+.btn-colab-clima.activo-si {
+  background: rgba(2, 132, 199, 0.16);
+  border-color: var(--accent-secondary);
+  color: var(--accent-secondary);
+}
+
+.btn-colab-clima.activo-no {
+  background: rgba(185, 28, 28, 0.14);
+  border-color: var(--accent-danger);
+  color: var(--accent-danger);
 }
 
 .btn-ir-aqui,

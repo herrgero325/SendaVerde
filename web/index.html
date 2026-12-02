@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>SendaVerde - America</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=42" />
+  <link rel="stylesheet" href="style.css?v=43" />
 </head>
 <body class="tema-dia">
   <div id="map"></div>
@@ -64,19 +64,28 @@
     </div>
   </header>
 
-  <!-- Barra de navegacion paso a paso -->
-  <div id="barra-paso-a-paso" class="barra-paso-a-paso oculto">
-    <div id="paso-icono" class="paso-icono">AVANCE</div>
-    <div class="paso-texto">
-      <div id="paso-principal" class="paso-principal">Segui por la calle principal</div>
-      <div id="paso-secundario" class="paso-secundario">Calculando giro siguiente...</div>
+  <!-- CONTENEDOR APILADO DE AVISOS SUPERIORES (EVITA SOLAPAMIENTOS) -->
+  <div class="top-notices-stack">
+    <!-- Banner de seleccion directa en mapa -->
+    <div id="banner-seleccion-mapa" class="banner-seleccion-mapa oculto">
+      <span id="texto-seleccion-mapa">Toca un punto exacto de la calle en el mapa</span>
+      <button id="btn-cancelar-seleccion" class="btn-cancelar-sel">Cancelar</button>
     </div>
-  </div>
 
-  <!-- Banner de seleccion directa en mapa -->
-  <div id="banner-seleccion-mapa" class="banner-seleccion-mapa oculto">
-    <span id="texto-seleccion-mapa">Toca un punto exacto de la calle en el mapa</span>
-    <button id="btn-cancelar-seleccion" class="btn-cancelar-sel">Cancelar</button>
+    <!-- Barra de navegacion paso a paso -->
+    <div id="barra-paso-a-paso" class="barra-paso-a-paso oculto">
+      <div id="paso-icono" class="paso-icono">AVANCE</div>
+      <div class="paso-texto">
+        <div id="paso-principal" class="paso-principal">Segui por la calle principal</div>
+        <div id="paso-secundario" class="paso-secundario">Calculando giro siguiente...</div>
+      </div>
+    </div>
+
+    <!-- Banner de verificacion de calle anegada -->
+    <div id="banner-verificacion-agua" class="banner-agua oculto"></div>
+
+    <!-- Cinta dinamica de hidratacion / calor -->
+    <div id="cinta-salud" class="cinta-salud oculto"></div>
   </div>
 
   <!-- Brujula orbital derecha -->
@@ -96,12 +105,6 @@
       <svg class="ico-svg" viewBox="0 0 24 24"><path d="M15.55 5.55L11 1v3.07C7.06 4.56 4 7.92 4 12s3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91s2.16-5.43 5-5.91V10l4.55-4.45zM19.93 11c-.17-1.39-.72-2.73-1.62-3.89l-1.42 1.42c.54.75.88 1.6 1.02 2.47h2.02zM13 17.9v2.02c1.39-.17 2.74-.71 3.9-1.61l-1.44-1.44c-.75.54-1.59.89-2.46 1.03zm3.89-2.42l1.42 1.41c.9-1.16 1.45-2.5 1.62-3.89h-2.02c-.14.87-.48 1.72-1.02 2.48z"/></svg>
     </button>
   </div>
-
-  <!-- Cinta dinamica de hidratacion / calor -->
-  <div id="cinta-salud" class="cinta-salud oculto"></div>
-
-  <!-- Banner de verificacion de calle anegada -->
-  <div id="banner-verificacion-agua" class="banner-agua oculto"></div>
 
   <!-- Panel desplegable de Noticias Climaticas -->
   <div id="panel-noticias-clima" class="panel-noticias-clima oculto">
@@ -311,6 +314,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=42"></script>
+  <script src="app.js?v=43"></script>
 </body>
 </html>

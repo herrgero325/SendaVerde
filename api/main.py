@@ -50,14 +50,22 @@ SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "SendaVerde América <onboarding@resend.dev>").strip()
 ADMIN_KEY = os.getenv("SENDAVERDE_ADMIN_KEY", "").strip()
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in ("1", "true", "yes")
+VERIFY_SMN_SSL = os.getenv("VERIFY_SMN_SSL", "true").strip().lower() in ("1", "true", "yes")
+LOG_PROXY_IPS = os.getenv("LOG_PROXY_IPS", "false").strip().lower() in ("1", "true", "yes")
 
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
-TOKEN_TTL_SEC = 30 * 24 * 3600  # 30 días
-OTP_TTL_MS = 15 * 60 * 1000     # 15 minutos
+TOKEN_TTL_SEC = 30 * 24 * 3600           # 30 días
+OTP_TTL_MS = 15 * 60 * 1000              # 15 minutos
 MAX_OTP_INTENTOS = 5
+MAX_OTP_REENVIOS_HORA = 5
+VENTANA_REENVIO_OTP_MS = 3600 * 1000
+UMBRAL_BACKOFF_LOGIN = 5
 PBKDF2_ITERATIONS = 600_000
 DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
-VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000  # 6 horas por cuadra
+MAX_VIDA_ANEGAMIENTO_MS = 3 * 3600 * 1000
+MARGEN_PURGA_MS = 15 * 60 * 1000
+VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000
 BOUNDS_AMERICA = {
     "min_lat": -35.53,
     "max_lat": -35.45,
@@ -110,6 +118,9 @@ class DBAdapter:
             cur.execute(adapted, params)
             return cur
         return self.conn.execute(adapted, params)
+
+    def commit(self) -> None:
+        self.conn.commit()
 
 
 @contextmanager
@@ -198,7 +209,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
                 "accept": "application/json",
                 "api-key": BREVO_API_KEY,
                 "content-type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.9",
+                "User-Agent": "SendaVerdeAmerica/1.9.4",
             },
         )
 
@@ -261,7 +272,7 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
             headers={
                 "Authorization": f"Bearer {RESEND_API_KEY}",
                 "Content-Type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.9",
+                "User-Agent": "SendaVerdeAmerica/1.9.4",
             },
         )
 
@@ -323,6 +334,9 @@ def verificar_token_vecino(token: str) -> Optional[dict]:
 
 
 def cargar_catalogos_urbanos() -> None:
+    ARISTAS_VALIDAS.clear()
+    COMERCIOS_VALIDOS.clear()
+
     if GRAFO_PATH.exists():
         with open(GRAFO_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -367,6 +381,10 @@ def init_db() -> None:
                 otp_hash TEXT DEFAULT '',
                 otp_expira_ms {bigint_type} DEFAULT 0,
                 otp_intentos INTEGER NOT NULL DEFAULT 0,
+                otp_reenvios INTEGER NOT NULL DEFAULT 0,
+                otp_reenvio_ventana_ms {bigint_type} DEFAULT 0,
+                login_fallos INTEGER NOT NULL DEFAULT 0,
+                login_bloqueo_ms {bigint_type} DEFAULT 0,
                 creado_ms {bigint_type} NOT NULL
             )
             """
@@ -374,10 +392,22 @@ def init_db() -> None:
 
         if USE_POSTGRES:
             db.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS otp_intentos INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS otp_reenvios INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS otp_reenvio_ventana_ms BIGINT DEFAULT 0")
+            db.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS login_fallos INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS login_bloqueo_ms BIGINT DEFAULT 0")
         else:
             cols = [r["name"] for r in db.execute("PRAGMA table_info(usuarios)").fetchall()]
             if "otp_intentos" not in cols:
                 db.execute("ALTER TABLE usuarios ADD COLUMN otp_intentos INTEGER NOT NULL DEFAULT 0")
+            if "otp_reenvios" not in cols:
+                db.execute("ALTER TABLE usuarios ADD COLUMN otp_reenvios INTEGER NOT NULL DEFAULT 0")
+            if "otp_reenvio_ventana_ms" not in cols:
+                db.execute("ALTER TABLE usuarios ADD COLUMN otp_reenvio_ventana_ms INTEGER DEFAULT 0")
+            if "login_fallos" not in cols:
+                db.execute("ALTER TABLE usuarios ADD COLUMN login_fallos INTEGER NOT NULL DEFAULT 0")
+            if "login_bloqueo_ms" not in cols:
+                db.execute("ALTER TABLE usuarios ADD COLUMN login_bloqueo_ms INTEGER DEFAULT 0")
 
         db.execute(
             f"""
@@ -432,10 +462,18 @@ def init_db() -> None:
                 lon REAL NOT NULL,
                 coords_json TEXT NOT NULL,
                 autor TEXT NOT NULL,
-                expira_ms {bigint_type} NOT NULL
+                expira_ms {bigint_type} NOT NULL,
+                max_expira_ms {bigint_type} DEFAULT 0
             )
             """
         )
+
+        if USE_POSTGRES:
+            db.execute("ALTER TABLE anegamientos_activos ADD COLUMN IF NOT EXISTS max_expira_ms BIGINT DEFAULT 0")
+        else:
+            cols_a = [r["name"] for r in db.execute("PRAGMA table_info(anegamientos_activos)").fetchall()]
+            if "max_expira_ms" not in cols_a:
+                db.execute("ALTER TABLE anegamientos_activos ADD COLUMN max_expira_ms INTEGER DEFAULT 0")
 
         db.execute(
             f"""
@@ -443,6 +481,17 @@ def init_db() -> None:
                 arista_id TEXT PRIMARY KEY,
                 conteo INTEGER NOT NULL DEFAULT 1,
                 ultimo_evento_ms {bigint_type} DEFAULT 0
+            )
+            """
+        )
+
+        db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS anegamientos_eventos (
+                id {pk_auto},
+                arista_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                timestamp_ms {bigint_type} NOT NULL
             )
             """
         )
@@ -551,21 +600,23 @@ def calcular_geometria_solar_america(dt_local: datetime) -> tuple[float, float]:
 def despejar_densidad_copa_base(
     sombra_percibida: float, azimut_calle: float, dt_local: datetime
 ) -> tuple[float, float, float]:
-    """Devuelve (copa_base, elevacion_solar, peso_observacion)."""
+    """Devuelve (copa_base, elevacion_solar, peso_observacion) con rampa continua."""
     elevacion, azimut_sol = calcular_geometria_solar_america(dt_local)
     s_obj = max(0.05, min(0.95, sombra_percibida))
 
-    if elevacion < 10.0:
-        peso = 0.25 if elevacion >= 4.0 else 0.10
+    peso = round(max(0.10, min(1.0, (elevacion - 4.0) / 12.0)), 2)
+
+    if elevacion <= 4.0:
         return round(s_obj, 2), round(elevacion, 1), peso
 
-    elev_rad = math.radians(elevacion)
+    factor_elev = max(0.0, min(1.0, (elevacion - 4.0) / 8.0))
+    elev_rad = math.radians(max(8.0, elevacion))
     factor_perp = abs(math.sin(math.radians(azimut_sol - azimut_calle)))
 
     def sombra_modelada(c: float) -> float:
         altura_copa = 3.0 + c * 9.0
         longitud_sombra = altura_copa / math.tan(elev_rad)
-        bono = min(0.24, (longitud_sombra / 22.0) * factor_perp * c)
+        bono = min(0.24, (longitud_sombra / 22.0) * factor_perp * c) * factor_elev
         return c + bono
 
     lo, hi = 0.05, 0.95
@@ -577,7 +628,7 @@ def despejar_densidad_copa_base(
             hi = mid
 
     copa = 0.5 * (lo + hi)
-    return round(copa, 2), round(elevacion, 1), 1.0
+    return round(copa, 2), round(elevacion, 1), peso
 
 
 def exigir_vecino_autenticado(authorization: Optional[str] = Header(default=None)) -> dict:
@@ -682,7 +733,9 @@ class ReporteAguaIn(BaseModel):
         v = v.strip()
         if not ID_REGEX.match(v):
             raise ValueError("Identificador de cuadra inválido.")
-        if ARISTAS_VALIDAS and v not in ARISTAS_VALIDAS:
+        if not ARISTAS_VALIDAS:
+            raise ValueError("Catálogo urbano no disponible en el servidor.")
+        if v not in ARISTAS_VALIDAS:
             raise ValueError("La cuadra indicada no pertenece al grafo de América.")
         return v
 
@@ -735,7 +788,9 @@ class ReporteSombraIn(BaseModel):
         v = v.strip()
         if not ID_REGEX.match(v):
             raise ValueError("Identificador de cuadra inválido.")
-        if ARISTAS_VALIDAS and v not in ARISTAS_VALIDAS:
+        if not ARISTAS_VALIDAS:
+            raise ValueError("Catálogo urbano no disponible en el servidor.")
+        if v not in ARISTAS_VALIDAS:
             raise ValueError("Cuadra no registrada en América.")
         return v
 
@@ -753,11 +808,22 @@ class FeedbackVecinoIn(BaseModel):
         return limpio
 
 
-limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+def obtener_ip_cliente(request: Request) -> str:
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if LOG_PROXY_IPS:
+        peer = request.client.host if request.client else "unknown"
+        if xff:
+            print(f"[ip-diag] peer={peer} xff={xff}")
+    if TRUST_PROXY_HEADERS and xff:
+        return xff.split(",")[-1].strip()
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=obtener_ip_cliente, default_limits=["60/minute"])
 
 app = FastAPI(
     title="SendaVerde América API",
-    version="1.9.0",
+    version="1.9.4",
     docs_url=None,
     redoc_url=None,
 )
@@ -856,17 +922,26 @@ def ver_logs_auditoria(
                 "SELECT * FROM feedback_vecinos ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         ]
-        zonas_anegables = [
-            {
-                "arista_id": r["arista_id"],
-                "calle": ARISTAS_VALIDAS.get(r["arista_id"], {}).get("n", r["arista_id"]),
-                "episodios_acumulados": r["conteo"],
-                "clasificacion": "Propensa a anegamientos (confirmada)" if r["conteo"] >= 3 else "En observacion",
-            }
-            for r in db.execute(
-                "SELECT arista_id, conteo FROM anegamientos_historial ORDER BY conteo DESC LIMIT 50"
-            ).fetchall()
-        ]
+        zonas_anegables = []
+        for r in db.execute(
+            "SELECT arista_id, conteo FROM anegamientos_historial ORDER BY conteo DESC LIMIT 50"
+        ).fetchall():
+            aid = r["arista_id"]
+            distintos_row = db.execute(
+                "SELECT COUNT(DISTINCT email) FROM anegamientos_eventos WHERE arista_id = ?",
+                (aid,),
+            ).fetchone()
+            vecinos_distintos = _val_count(distintos_row) if distintos_row else 0
+            confirmada = int(r["conteo"] or 0) >= 3 and vecinos_distintos >= 2
+            zonas_anegables.append(
+                {
+                    "arista_id": aid,
+                    "calle": ARISTAS_VALIDAS.get(aid, {}).get("n", aid),
+                    "episodios_acumulados": r["conteo"],
+                    "vecinos_distintos": vecinos_distintos,
+                    "clasificacion": "Propensa a anegamientos (confirmada)" if confirmada else "En observacion",
+                }
+            )
 
     return {
         "total_mostrados": len(logs),
@@ -911,8 +986,11 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 
         db.execute(
             """
-            INSERT INTO usuarios (email, username, password_hash, salt, verificado, otp_hash, otp_expira_ms, otp_intentos, creado_ms)
-            VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?)
+            INSERT INTO usuarios (
+                email, username, password_hash, salt, verificado,
+                otp_hash, otp_expira_ms, otp_intentos, otp_reenvios, otp_reenvio_ventana_ms, creado_ms
+            )
+            VALUES (?, ?, ?, ?, 0, ?, ?, 0, 1, ?, ?)
             ON CONFLICT(email) DO UPDATE SET
                 username = excluded.username,
                 password_hash = excluded.password_hash,
@@ -920,9 +998,11 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
                 verificado = 0,
                 otp_hash = excluded.otp_hash,
                 otp_expira_ms = excluded.otp_expira_ms,
-                otp_intentos = 0
+                otp_intentos = 0,
+                otp_reenvios = 1,
+                otp_reenvio_ventana_ms = excluded.otp_reenvio_ventana_ms
             """,
-            (payload.email, payload.username, pwd_hash, salt_hex, otp_hash, otp_expira, ahora_ms),
+            (payload.email, payload.username, pwd_hash, salt_hex, otp_hash, otp_expira, ahora_ms, ahora_ms),
         )
 
     return {
@@ -937,6 +1017,8 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 @limiter.limit("10/minute")
 def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
     ahora_ms = int(time.time() * 1000)
+    esperado = hashear_otp(payload.email, payload.codigo)
+
     with get_db() as db:
         row = db.execute(
             "SELECT email, username, verificado, otp_hash, otp_expira_ms, otp_intentos FROM usuarios WHERE email = ?",
@@ -946,45 +1028,68 @@ def verificar_otp_vecino(request: Request, payload: VerifyOtpIn):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No encontramos ese registro.")
 
         if int(row["verificado"]) == 1:
-            usr = row["username"] or payload.email.split("@")[0]
-            return {"ok": True, "email": payload.email, "username": usr, "token": crear_token_vecino(payload.email, usr)}
+            return {"ok": True, "ya_verificado": True}
 
-        intentos = int(row["otp_intentos"] or 0)
-        if intentos >= MAX_OTP_INTENTOS:
+        if int(row["otp_intentos"] or 0) >= MAX_OTP_INTENTOS:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Superaste el límite de intentos. Tocá 'Reenviar código' para generar uno nuevo.",
             )
 
-        if int(row["otp_expira_ms"] or 0) < ahora_ms:
+        if int(row["otp_expira_ms"] or 0) < ahora_ms or not (row["otp_hash"] or ""):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="El código venció. Tocá 'Reenviar código'.",
             )
 
-        esperado = hashear_otp(payload.email, payload.codigo)
-        if not hmac.compare_digest(esperado, row["otp_hash"] or ""):
-            nuevos_intentos = intentos + 1
-            if nuevos_intentos >= MAX_OTP_INTENTOS:
-                db.execute(
-                    "UPDATE usuarios SET otp_intentos = ?, otp_hash = '', otp_expira_ms = 0 WHERE email = ?",
-                    (nuevos_intentos, payload.email),
-                )
-            else:
-                db.execute(
-                    "UPDATE usuarios SET otp_intentos = ? WHERE email = ?",
-                    (nuevos_intentos, payload.email),
-                )
+        cur_inc = db.execute(
+            """
+            UPDATE usuarios
+            SET otp_intentos = otp_intentos + 1
+            WHERE email = ? AND verificado = 0 AND otp_intentos < ?
+            """,
+            (payload.email, MAX_OTP_INTENTOS),
+        )
+        if getattr(cur_inc, "rowcount", 0) == 0:
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Superaste el límite de intentos. Tocá 'Reenviar código' para generar uno nuevo.",
+            )
+
+        codigo_ok = hmac.compare_digest(esperado, row["otp_hash"] or "")
+        if not codigo_ok:
+            db.execute(
+                """
+                UPDATE usuarios
+                SET otp_hash = CASE WHEN otp_intentos >= ? THEN '' ELSE otp_hash END,
+                    otp_expira_ms = CASE WHEN otp_intentos >= ? THEN 0 ELSE otp_expira_ms END
+                WHERE email = ?
+                """,
+                (MAX_OTP_INTENTOS, MAX_OTP_INTENTOS, payload.email),
+            )
+            db.commit()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Código incorrecto. Revisá tu correo.",
             )
 
-        usr = row["username"] or payload.email.split("@")[0]
-        db.execute(
-            "UPDATE usuarios SET verificado = 1, otp_hash = '', otp_expira_ms = 0, otp_intentos = 0 WHERE email = ?",
-            (payload.email,),
+        cur_ok = db.execute(
+            """
+            UPDATE usuarios
+            SET verificado = 1, otp_hash = '', otp_expira_ms = 0, otp_intentos = 0, login_fallos = 0, login_bloqueo_ms = 0
+            WHERE email = ? AND verificado = 0 AND otp_hash = ? AND otp_expira_ms >= ?
+            """,
+            (payload.email, row["otp_hash"], ahora_ms),
         )
+        if getattr(cur_ok, "rowcount", 0) == 0:
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El código ya fue utilizado o venció.",
+            )
+
+        usr = row["username"] or payload.email.split("@")[0]
 
     token = crear_token_vecino(payload.email, usr)
     return {"ok": True, "email": payload.email, "username": usr, "token": token}
@@ -1000,7 +1105,7 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
 
     with get_db() as db:
         row = db.execute(
-            "SELECT email, username, verificado FROM usuarios WHERE email = ?",
+            "SELECT email, username, verificado, otp_reenvios, otp_reenvio_ventana_ms FROM usuarios WHERE email = ?",
             (payload.email,),
         ).fetchone()
         if not row:
@@ -1008,11 +1113,31 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
         if int(row["verificado"]) == 1:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La cuenta ya está verificada.")
 
+        ventana_inicio = int(row["otp_reenvio_ventana_ms"] or 0)
+        reenvios_actuales = int(row["otp_reenvios"] or 0)
+        if (ahora_ms - ventana_inicio) >= VENTANA_REENVIO_OTP_MS:
+            ventana_inicio = ahora_ms
+            reenvios_actuales = 0
+
+        if reenvios_actuales >= MAX_OTP_REENVIOS_HORA:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Alcanzaste el máximo de reenvíos por hora para este correo. Intentá más tarde.",
+            )
+
         usr = row["username"] or payload.email.split("@")[0]
         enviar_codigo_verificacion(payload.email, usr, codigo)
         db.execute(
-            "UPDATE usuarios SET otp_hash = ?, otp_expira_ms = ?, otp_intentos = 0 WHERE email = ?",
-            (otp_hash, otp_expira, payload.email),
+            """
+            UPDATE usuarios
+            SET otp_hash = ?,
+                otp_expira_ms = ?,
+                otp_intentos = 0,
+                otp_reenvios = ?,
+                otp_reenvio_ventana_ms = ?
+            WHERE email = ?
+            """,
+            (otp_hash, otp_expira, reenvios_actuales + 1, ventana_inicio, payload.email),
         )
 
     return {"ok": True}
@@ -1022,19 +1147,55 @@ def reenviar_otp_vecino(request: Request, payload: ResendOtpIn):
 @limiter.limit("8/minute")
 def login_vecino(request: Request, payload: LoginVecinoIn):
     ident = payload.identificador.strip()
+    ahora_ms = int(time.time() * 1000)
+
     with get_db() as db:
         if "@" in ident:
             row = db.execute(
-                "SELECT email, username, password_hash, salt, verificado FROM usuarios WHERE email = ?",
+                "SELECT email, username, password_hash, salt, verificado, login_fallos, login_bloqueo_ms FROM usuarios WHERE email = ?",
                 (ident.lower(),),
             ).fetchone()
         else:
             row = db.execute(
-                "SELECT email, username, password_hash, salt, verificado FROM usuarios WHERE LOWER(username) = LOWER(?)",
+                "SELECT email, username, password_hash, salt, verificado, login_fallos, login_bloqueo_ms FROM usuarios WHERE LOWER(username) = LOWER(?)",
                 (ident,),
             ).fetchone()
 
+        bloqueo_actual = int(row["login_bloqueo_ms"] or 0) if row else 0
+        if row and bloqueo_actual > ahora_ms:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Demasiados intentos fallidos. Esperá unos minutos antes de volver a intentar.",
+            )
+
+        # Si el bloqueo temporal ya venció, reiniciamos el contador para evitar reactivación con 1 fallo
+        if row and bloqueo_actual > 0 and bloqueo_actual <= ahora_ms:
+            db.execute(
+                "UPDATE usuarios SET login_fallos = 0, login_bloqueo_ms = 0 WHERE email = ?",
+                (row["email"],),
+            )
+            db.commit()
+
         if not row or not verificar_password(payload.password, row["password_hash"], row["salt"]):
+            if row:
+                db.execute(
+                    "UPDATE usuarios SET login_fallos = login_fallos + 1 WHERE email = ?",
+                    (row["email"],),
+                )
+                actualizado = db.execute(
+                    "SELECT login_fallos FROM usuarios WHERE email = ?",
+                    (row["email"],),
+                ).fetchone()
+                fallos = int(actualizado["login_fallos"] or 1) if actualizado else 1
+                if fallos >= UMBRAL_BACKOFF_LOGIN:
+                    # Backoff progresivo: 1 min, 2 min, 4 min, 8 min, tope 15 min
+                    minutos_espera = min(15, 2 ** (fallos - UMBRAL_BACKOFF_LOGIN))
+                    bloqueo = ahora_ms + (minutos_espera * 60 * 1000)
+                    db.execute(
+                        "UPDATE usuarios SET login_bloqueo_ms = ? WHERE email = ?",
+                        (bloqueo, row["email"]),
+                    )
+                db.commit()
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Usuario/correo o contraseña incorrectos.",
@@ -1045,6 +1206,11 @@ def login_vecino(request: Request, payload: LoginVecinoIn):
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"PENDIENTE_OTP:{row['email']}",
             )
+
+        db.execute(
+            "UPDATE usuarios SET login_fallos = 0, login_bloqueo_ms = 0 WHERE email = ?",
+            (row["email"],),
+        )
 
         usr = row["username"] or row["email"].split("@")[0]
         token = crear_token_vecino(row["email"], usr)
@@ -1117,13 +1283,13 @@ def proxy_alerta_smn(request: Request):
         "carlos tejedor",
         "pellegrini",
     )
-    ssl_ctx = ssl._create_unverified_context()
+    ssl_ctx = ssl.create_default_context() if VERIFY_SMN_SSL else ssl._create_unverified_context()
 
     for url in urls_smn:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "SendaVerdeAmerica/1.9"},
+                headers={"User-Agent": "SendaVerdeAmerica/1.9.4"},
             )
             with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -1145,7 +1311,7 @@ def proxy_alerta_smn(request: Request):
 @limiter.limit("60/minute")
 def obtener_estado(request: Request):
     ahora_ms = int(time.time() * 1000)
-    limite_limpieza = ahora_ms - (15 * 60 * 1000)
+    limite_limpieza = ahora_ms - MARGEN_PURGA_MS
 
     with get_db() as db:
         db.execute("DELETE FROM anegamientos_activos WHERE expira_ms < ?", (limite_limpieza,))
@@ -1155,7 +1321,8 @@ def obtener_estado(request: Request):
         ).fetchall()
         clima_rows = db.execute("SELECT comercio_id, estado FROM reportes_clima").fetchall()
         agua_rows = db.execute(
-            "SELECT arista_id, direccion, lat, lon, coords_json, expira_ms FROM anegamientos_activos"
+            "SELECT arista_id, direccion, lat, lon, coords_json, expira_ms FROM anegamientos_activos WHERE expira_ms > ?",
+            (ahora_ms,),
         ).fetchall()
         hist_rows = db.execute("SELECT arista_id, conteo FROM anegamientos_historial").fetchall()
 
@@ -1205,23 +1372,42 @@ def reportar_agua(
     usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     ahora_ms = int(time.time() * 1000)
-    expira_ms = ahora_ms + DURACION_ANEGAMIENTO_MS
+    nueva_expira = ahora_ms + DURACION_ANEGAMIENTO_MS
+    nuevo_max_expira = ahora_ms + MAX_VIDA_ANEGAMIENTO_MS
 
     info_oficial = ARISTAS_VALIDAS.get(payload.arista_id)
-    coords_seguras = info_oficial["c"] if info_oficial and info_oficial["c"] else (payload.coords_arista or [])
+    coords_seguras = info_oficial["c"] if info_oficial and info_oficial["c"] else []
 
     with get_db() as db:
+        existente = db.execute(
+            "SELECT expira_ms, max_expira_ms FROM anegamientos_activos WHERE arista_id = ?",
+            (payload.arista_id,),
+        ).fetchone()
+
+        episodio_ya_activo = bool(existente and int(existente["expira_ms"] or 0) > ahora_ms)
+
+        if episodio_ya_activo:
+            tope_actual = int(existente["max_expira_ms"] or 0)
+            if tope_actual <= ahora_ms:
+                tope_actual = nuevo_max_expira
+            expira_final = min(nueva_expira, tope_actual)
+            max_expira_final = tope_actual
+        else:
+            expira_final = nueva_expira
+            max_expira_final = nuevo_max_expira
+
         db.execute(
             """
-            INSERT INTO anegamientos_activos (arista_id, direccion, lat, lon, coords_json, autor, expira_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO anegamientos_activos (arista_id, direccion, lat, lon, coords_json, autor, expira_ms, max_expira_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(arista_id) DO UPDATE SET
                 direccion = excluded.direccion,
                 lat = excluded.lat,
                 lon = excluded.lon,
                 coords_json = excluded.coords_json,
                 autor = excluded.autor,
-                expira_ms = excluded.expira_ms
+                expira_ms = excluded.expira_ms,
+                max_expira_ms = excluded.max_expira_ms
             """,
             (
                 payload.arista_id,
@@ -1230,25 +1416,35 @@ def reportar_agua(
                 payload.lon,
                 json.dumps(coords_seguras),
                 usuario["username"],
-                expira_ms,
+                expira_final,
+                max_expira_final,
             ),
         )
 
-        hist_row = db.execute(
-            "SELECT conteo, ultimo_evento_ms FROM anegamientos_historial WHERE arista_id = ?",
-            (payload.arista_id,),
-        ).fetchone()
+        if not episodio_ya_activo:
+            hist_row = db.execute(
+                "SELECT conteo, ultimo_evento_ms FROM anegamientos_historial WHERE arista_id = ?",
+                (payload.arista_id,),
+            ).fetchone()
 
-        if not hist_row:
-            db.execute(
-                "INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms) VALUES (?, 1, ?)",
-                (payload.arista_id, ahora_ms),
-            )
-        elif (ahora_ms - int(hist_row["ultimo_evento_ms"] or 0)) >= VENTANA_DEDUP_HISTORIAL_MS:
-            db.execute(
-                "UPDATE anegamientos_historial SET conteo = conteo + 1, ultimo_evento_ms = ? WHERE arista_id = ?",
-                (ahora_ms, payload.arista_id),
-            )
+            if not hist_row:
+                db.execute(
+                    "INSERT INTO anegamientos_historial (arista_id, conteo, ultimo_evento_ms) VALUES (?, 1, ?)",
+                    (payload.arista_id, ahora_ms),
+                )
+                db.execute(
+                    "INSERT INTO anegamientos_eventos (arista_id, email, timestamp_ms) VALUES (?, ?, ?)",
+                    (payload.arista_id, usuario["email"], ahora_ms),
+                )
+            elif (ahora_ms - int(hist_row["ultimo_evento_ms"] or 0)) >= VENTANA_DEDUP_HISTORIAL_MS:
+                db.execute(
+                    "UPDATE anegamientos_historial SET conteo = conteo + 1, ultimo_evento_ms = ? WHERE arista_id = ?",
+                    (ahora_ms, payload.arista_id),
+                )
+                db.execute(
+                    "INSERT INTO anegamientos_eventos (arista_id, email, timestamp_ms) VALUES (?, ?, ?)",
+                    (payload.arista_id, usuario["email"], ahora_ms),
+                )
 
         registrar_log_reporte(
             db,
@@ -1260,7 +1456,7 @@ def reportar_agua(
             ahora_ms,
         )
 
-    return {"ok": True, "expira": expira_ms}
+    return {"ok": True, "expira": expira_final}
 
 
 @app.post("/api/anegamientos/{arista_id}/confirmar")
@@ -1274,14 +1470,30 @@ def confirmar_anegamiento(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
 
     ahora_ms = int(time.time() * 1000)
-    nuevo_expira = ahora_ms + DURACION_ANEGAMIENTO_MS
     with get_db() as db:
         row_act = db.execute(
-            "SELECT direccion, autor FROM anegamientos_activos WHERE arista_id = ?",
+            "SELECT direccion, autor, expira_ms, max_expira_ms FROM anegamientos_activos WHERE arista_id = ?",
             (arista_id,),
         ).fetchone()
-        if not row_act:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte no encontrado")
+        if not row_act or int(row_act["expira_ms"] or 0) <= ahora_ms:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reporte activo no encontrado")
+
+        if row_act["autor"] == usuario["username"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Otro vecino debe confirmar el reporte para extenderlo.",
+            )
+
+        tope_vida = int(row_act["max_expira_ms"] or 0)
+        if tope_vida <= 0:
+            tope_vida = int(row_act["expira_ms"] or ahora_ms) + (MAX_VIDA_ANEGAMIENTO_MS - DURACION_ANEGAMIENTO_MS)
+
+        nuevo_expira = min(ahora_ms + DURACION_ANEGAMIENTO_MS, tope_vida)
+        if nuevo_expira <= int(row_act["expira_ms"] or 0):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Este anegamiento ya alcanzó el tiempo máximo de confirmación continua.",
+            )
 
         db.execute(
             "UPDATE anegamientos_activos SET expira_ms = ?, autor = ? WHERE arista_id = ?",
@@ -1293,7 +1505,7 @@ def confirmar_anegamiento(
             "ANEGAMIENTO_CONFIRMADO",
             arista_id,
             row_act["direccion"],
-            "Reconfirmado (+30 min)",
+            "Reconfirmado (+30 min, sujeto a tope de 3 h)",
             usuario,
             ahora_ms,
         )

@@ -170,6 +170,20 @@ function mostrarToast(texto, duracionMs = 3800) {
   }, duracionMs);
 }
 
+async function extraerDetalleError(res, fallback) {
+  try {
+    const data = await res.json();
+    if (data && typeof data.detail === "string" && data.detail.trim()) {
+      return data.detail.trim();
+    }
+    if (data && Array.isArray(data.detail) && data.detail.length > 0) {
+      const primerMsg = data.detail[0]?.msg;
+      if (primerMsg) return String(primerMsg);
+    }
+  } catch (_) {}
+  return fallback;
+}
+
 async function fetchAutenticado(url, options = {}) {
   const headers = {
     "Content-Type": "application/json",
@@ -187,6 +201,33 @@ async function fetchAutenticado(url, options = {}) {
     throw new Error("Sesion vencida o no iniciada.");
   }
   return res;
+}
+
+async function validarSesionGuardada() {
+  if (!usuarioVecino || !usuarioVecino.token) return;
+  try {
+    const res = await fetch(`${API_BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${usuarioVecino.token}` }
+    });
+    if (res.status === 401) {
+      usuarioVecino = null;
+      localStorage.removeItem("sendaverde_usuario");
+      actualizarUIUsuario();
+      return;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.email) {
+        usuarioVecino = {
+          ...usuarioVecino,
+          email: data.email,
+          username: data.username || usuarioVecino.username
+        };
+        localStorage.setItem("sendaverde_usuario", JSON.stringify(usuarioVecino));
+        actualizarUIUsuario();
+      }
+    }
+  } catch (_) {}
 }
 
 function activarModoSeleccionMapa(modo) {
@@ -245,6 +286,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   iniciarMapa();
   actualizarUIUsuario();
+  validarSesionGuardada();
   actualizarEstadoSolarYAlertas();
   await obtenerClimaRealAmerica();
   await cargarDatos();
@@ -330,6 +372,32 @@ function actualizarBrujulaVisual() {
   if (dial) {
     dial.style.transform = `rotate(${-bearing}deg)`;
   }
+}
+
+// --- HELPERS DE RIESGO DEM ---
+function obtenerInfoDEMArista(arista) {
+  const nivel = arista?.nivel_dem || null;
+  const riesgoRaw =
+    arista?.riesgo_dem !== undefined && arista?.riesgo_dem !== null
+      ? Number(arista.riesgo_dem)
+      : arista?.riesgo_agua !== undefined && arista?.riesgo_agua !== null
+        ? Number(arista.riesgo_agua)
+        : null;
+
+  const sinDato = nivel === "sin_dato" || riesgoRaw === null || !Number.isFinite(riesgoRaw);
+  const valor = sinDato ? 0 : Math.max(0, Math.min(1, riesgoRaw));
+
+  let etiqueta = "Normal";
+  if (sinDato) etiqueta = "Sin dato DEM";
+  else if (nivel === "zona_baja_orientativa" || valor >= 0.75) etiqueta = "Zona baja (orientativa)";
+  else if (nivel === "zona_baja_moderada" || valor >= 0.5) etiqueta = "Zona baja moderada";
+
+  return {
+    valor,
+    sinDato,
+    nivel: nivel || (sinDato ? "sin_dato" : "normal"),
+    etiqueta
+  };
 }
 
 // --- GEOMETRIA DE CALLES, PROYECCION EXACTA Y NUMERACION POR ALTURA ---
@@ -569,9 +637,11 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
             return (
               zonasStr.includes("rivadavia") ||
               zonasStr.includes("america") ||
+              zonasStr.includes("américa") ||
               zonasStr.includes("noroeste de buenos aires") ||
               zonasStr.includes("trenque lauquen") ||
               zonasStr.includes("general villegas") ||
+              zonasStr.includes("carlos tejedor") ||
               zonasStr.includes("pellegrini")
             );
           }) || alertas[0];
@@ -822,7 +892,7 @@ window.enviarFormularioAuth = async function () {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username, email, password })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
         mostrarToast(data.detail || "No se pudo iniciar el registro.");
@@ -849,7 +919,7 @@ window.enviarFormularioAuth = async function () {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ identificador, password })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
 
     if (!res.ok) {
       const detalle = String(data.detail || "");
@@ -904,7 +974,7 @@ window.verificarCodigoOTP = async function () {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email: emailPendienteOTP, codigo })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
 
     if (!res.ok) {
       mostrarToast(data.detail || "Codigo invalido.");
@@ -944,7 +1014,7 @@ window.reenviarCodigoOTP = async function () {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email: emailPendienteOTP })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       mostrarToast(data.detail || "No se pudo reenviar el codigo.");
       return;
@@ -999,9 +1069,9 @@ window.enviarFeedbackVecino = function () {
           mensaje
         })
       });
-      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        mostrarToast(data.detail || "No se pudo enviar el mensaje.");
+        const msgErr = await extraerDetalleError(res, "No se pudo enviar el mensaje.");
+        mostrarToast(msgErr);
         return;
       }
 
@@ -1104,20 +1174,70 @@ function renderizarWidgetClima() {
   descEl.textContent = desc;
 }
 
+// Geometria solar alineada exactamente con api/main.py (America, Buenos Aires)
 function calcularGeometriaSolar(fechaObjetivo) {
-  const horaDecimal = fechaObjetivo.getHours() + fechaObjetivo.getMinutes() / 60;
-  const diaAnio = Math.floor((fechaObjetivo - new Date(fechaObjetivo.getFullYear(), 0, 0)) / 86400000);
-  const declinacion = 23.44 * Math.sin(((2 * Math.PI) / 365) * (diaAnio - 81));
-  const anguloHorario = (horaDecimal - 12.2) * 15;
-  const latRad = (-35.4889 * Math.PI) / 180;
-  const decRad = (declinacion * Math.PI) / 180;
-  const haRad = (anguloHorario * Math.PI) / 180;
+  const partes = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  }).formatToParts(fechaObjetivo);
 
-  const sinElev =
-    Math.sin(latRad) * Math.sin(decRad) +
-    Math.cos(latRad) * Math.cos(decRad) * Math.cos(haRad);
-  const elevacion = Math.max(0, (Math.asin(sinElev) * 180) / Math.PI);
-  const azimut = (180 + anguloHorario + 360) % 360;
+  const getPart = (tipo) => Number(partes.find((p) => p.type === tipo)?.value || 0);
+  const anio = getPart("year");
+  const mes = getPart("month");
+  const dia = getPart("day");
+  const hora = getPart("hour") % 24;
+  const minuto = getPart("minute");
+  const segundo = getPart("second");
+
+  const horaDecimal = hora + minuto / 60.0 + segundo / 3600.0;
+  const inicioAnio = Date.UTC(anio, 0, 1);
+  const hoyUtc = Date.UTC(anio, mes - 1, dia);
+  const diaAnio = Math.floor((hoyUtc - inicioAnio) / 86400000) + 1;
+
+  const bRad = ((2.0 * Math.PI) / 365.0) * (diaAnio - 81);
+  const eotMin = 9.87 * Math.sin(2.0 * bRad) - 7.53 * Math.cos(bRad) - 1.5 * Math.sin(bRad);
+  const declinacion = 23.44 * Math.sin(bRad);
+
+  const mediodiaSolar = 13.20 - eotMin / 60.0;
+  const anguloHorario = (horaDecimal - mediodiaSolar) * 15.0;
+
+  const latRad = (-35.4889 * Math.PI) / 180.0;
+  const decRad = (declinacion * Math.PI) / 180.0;
+  const haRad = (anguloHorario * Math.PI) / 180.0;
+
+  const sinElev = Math.max(
+    -1.0,
+    Math.min(
+      1.0,
+      Math.sin(latRad) * Math.sin(decRad) + Math.cos(latRad) * Math.cos(decRad) * Math.cos(haRad)
+    )
+  );
+  const elevacion = Math.max(0.0, (Math.asin(sinElev) * 180.0) / Math.PI);
+
+  let azimut;
+  if (elevacion > 0.1) {
+    const cosAz = Math.max(
+      -1.0,
+      Math.min(
+        1.0,
+        (Math.sin(decRad) - Math.sin(latRad) * sinElev) /
+          (Math.cos(latRad) * Math.cos((elevacion * Math.PI) / 180.0))
+      )
+    );
+    azimut = (Math.acos(cosAz) * 180.0) / Math.PI;
+    if (anguloHorario > 0) {
+      azimut = 360.0 - azimut;
+    }
+  } else {
+    azimut = anguloHorario < 0 ? 90.0 : 270.0;
+  }
+
   return { elevacion, azimut };
 }
 
@@ -1190,8 +1310,9 @@ function calcularSombraArborea(arista) {
   const elevRad = (Math.max(8, estadoSolar.elevacion) * Math.PI) / 180;
   const longitudSombra = alturaCopa / Math.tan(elevRad);
 
-  const diffAng = Math.abs(((estadoSolar.azimut - arista.az + 180) % 180) - 90);
-  const factorPerpendicular = Math.sin((diffAng * Math.PI) / 180);
+  const factorPerpendicular = Math.abs(
+    Math.sin(((estadoSolar.azimut - (arista.az || 0)) * Math.PI) / 180)
+  );
   const bonoProyeccion = Math.min(0.24, (longitudSombra / 22) * factorPerpendicular * densidadCopa);
 
   return Math.max(0.02, Math.min(1.0, densidadCopa + bonoProyeccion));
@@ -1217,9 +1338,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=42"),
-      fetch("refugios.json?v=42"),
-      fetch("comercios.json?v=42").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=43"),
+      fetch("refugios.json?v=43"),
+      fetch("comercios.json?v=43").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -1266,7 +1387,7 @@ function construirGrafoYCapas() {
     const color = colorPorValor(valorColor);
     const haloColor = valorColor >= 0.58 ? "#a3e635" : "rgba(255,255,255,0.72)";
     const estaInundada = idsInundadosActivos.has(a.id);
-    const riesgoTopografico = a.riesgo_agua || 0;
+    const demInfo = obtenerInfoDEMArista(a);
 
     if (mostrarRedCompleta) {
       L.polyline(a.c, {
@@ -1293,7 +1414,8 @@ function construirGrafoYCapas() {
       s: sombraArb,
       k: a.k || 0.5,
       inundada: estaInundada,
-      riesgoAgua: riesgoTopografico,
+      riesgoAgua: demInfo.valor,
+      nivelDem: demInfo.nivel,
       n: a.n
     };
 
@@ -1313,7 +1435,10 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
   }
   exigirVecinoVerificado(async () => {
     const { arista, puntoProyectado } = aristaMasCercana(coords);
-    if (!arista) return;
+    if (!arista) {
+      mostrarToast("No se encontro una calle valida cerca del punto marcado.");
+      return;
+    }
 
     const dirFinal = (direccionTexto || arista.n).slice(0, 80);
     try {
@@ -1328,13 +1453,13 @@ function registrarReporteAnegamiento(direccionTexto, coords) {
         })
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        mostrarToast(err.detail || "No se pudo guardar el reporte.");
+        const msgErr = await extraerDetalleError(res, "No se pudo guardar el reporte.");
+        mostrarToast(msgErr);
         return;
       }
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast(e.message);
+      mostrarToast(e.message || "Error al publicar el reporte.");
       return;
     }
 
@@ -1386,9 +1511,14 @@ window.confirmarSigueInundada = function (aristaId) {
       const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/confirmar`, {
         method: "POST"
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msgErr = await extraerDetalleError(res, "No se pudo extender el reporte.");
+        mostrarToast(msgErr);
+        return;
+      }
       await sincronizarDesdeServidor();
-    } catch (_) {
+    } catch (e) {
+      mostrarToast(e.message || "Error al confirmar el reporte.");
       return;
     }
     dibujarCapaAnegamientos();
@@ -1403,9 +1533,14 @@ window.marcarYaBajoAgua = function (aristaId) {
       const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/bajo`, {
         method: "POST"
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msgErr = await extraerDetalleError(res, "No se pudo actualizar el estado de la calle.");
+        mostrarToast(msgErr);
+        return;
+      }
       await sincronizarDesdeServidor();
-    } catch (_) {
+    } catch (e) {
+      mostrarToast(e.message || "Error al despejar la calle.");
       return;
     }
     dibujarCapaAnegamientos();
@@ -1422,14 +1557,23 @@ function dibujarCapaAnegamientos() {
 
   for (const a of grafo.aristas) {
     const vecesReportada = historialAnegamientos[a.id] || 0;
-    const riesgoTopografico = a.riesgo_agua || 0;
-    if (vecesReportada > 0 || riesgoTopografico >= 0.65) {
-      const intensidad = Math.min(0.88, 0.32 + vecesReportada * 0.14 + riesgoTopografico * 0.35);
-      const grosor = Math.min(9, 4 + vecesReportada * 1.2 + (riesgoTopografico >= 0.65 ? 1.5 : 0));
+    const demInfo = obtenerInfoDEMArista(a);
+    const esZonaBajaDEM =
+      !demInfo.sinDato &&
+      (demInfo.nivel === "zona_baja_orientativa" ||
+        demInfo.nivel === "zona_baja_moderada" ||
+        demInfo.valor >= 0.5);
+
+    if (vecesReportada > 0 || esZonaBajaDEM) {
+      const intensidad = Math.min(0.88, 0.32 + vecesReportada * 0.14 + demInfo.valor * 0.35);
+      const grosor = Math.min(9, 4 + vecesReportada * 1.2 + (esZonaBajaDEM ? 1.5 : 0));
       const cotaTxt = a.elev_m ? ` - Cota DEM: ${a.elev_m} m` : "";
+      const demTxt = demInfo.sinDato
+        ? "Sin dato DEM en este tramo"
+        : `${demInfo.etiqueta} (<strong>${Math.round(demInfo.valor * 100)}%</strong>)${cotaTxt}`;
       const estadoZona =
         vecesReportada >= 3
-          ? `<br><span style="color:#0369a1;font-weight:800;">Zona propensa a anegamientos (confirmada por vecinos)</span>`
+          ? `<br><span style="color:#0369a1;font-weight:800;">Zona propensa a anegamientos (historial vecinal)</span>`
           : "";
 
       L.polyline(a.c, {
@@ -1442,7 +1586,7 @@ function dibujarCapaAnegamientos() {
         .addTo(capaAnegamientosGroup)
         .bindPopup(
           `<strong>${escapeHTML(a.n)}</strong>${estadoZona}<br>` +
-          `Riesgo topografico bajo: <strong>${Math.round(riesgoTopografico * 100)}%</strong>${cotaTxt}<br>` +
+          `Relieve relativo: ${demTxt}<br>` +
           `Reportes vecinales historicos: <strong>${vecesReportada}</strong>`
         );
     }
@@ -1715,6 +1859,7 @@ async function geocodificarDireccionAmerica(texto) {
     if (data && data.length > 0) {
       const lat = parseFloat(data[0].lat);
       const lon = parseFloat(data[0].lon);
+      if (!dentroDeAmerica(lat, lon)) return null;
       const { arista, puntoProyectado } = aristaMasCercana([lat, lon]);
       return {
         nombre: limpio,
@@ -1797,10 +1942,14 @@ window.reportarClimaComercio = function (idComercio, estado) {
           estado
         })
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msgErr = await extraerDetalleError(res, "No se pudo actualizar la climatizacion.");
+        mostrarToast(msgErr);
+        return;
+      }
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast(e.message);
+      mostrarToast(e.message || "Error al guardar climatizacion.");
       return;
     }
 
@@ -1834,7 +1983,10 @@ function abrirInspectorCuadra(arista, puntoExacto) {
   const pctSombra = Math.round(sombraArb * 100);
   const tempEst = estimarTemperaturaPunto(sombraArb, arista.k || 0.5).toFixed(1);
   const vecesInundada = historialAnegamientos[arista.id] || 0;
-  const riesgoPct = Math.round((arista.riesgo_agua || 0) * 100);
+  const demInfo = obtenerInfoDEMArista(arista);
+  const riesgoTexto = demInfo.sinDato
+    ? `s/d (${vecesInundada}x)`
+    : `${Math.round(demInfo.valor * 100)}% (${vecesInundada}x)`;
   const cotaInfo = arista.elev_m ? ` - Cota ${arista.elev_m}m` : "";
 
   const alturaEst = estimarAlturaEnPunto(arista, puntoExacto);
@@ -1875,8 +2027,8 @@ function abrirInspectorCuadra(arista, puntoExacto) {
         <span class="metrica-label">Temp. estimada</span>
       </div>
       <div class="metrica-box">
-        <span class="metrica-valor">${riesgoPct}% (${vecesInundada}x)</span>
-        <span class="metrica-label">Riesgo agua</span>
+        <span class="metrica-valor">${riesgoTexto}</span>
+        <span class="metrica-label">${escapeHTML(demInfo.etiqueta)}</span>
       </div>
     </div>
     <div class="acciones-ab-rapidas">
@@ -1954,14 +2106,18 @@ window.reportarCuadra = function (idArista, valorPercibido) {
           hora_cliente: horaCliente
         })
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const msgErr = await extraerDetalleError(res, "No se pudo guardar el reporte de sombra.");
+        mostrarToast(msgErr);
+        return;
+      }
       const data = await res.json();
       if (data && data.hora_reporte) {
         infoAjuste = ` (registrado a las ${data.hora_reporte} hs - copa ajustada ${Math.round(data.copa_base * 100)}%)`;
       }
       await sincronizarDesdeServidor();
     } catch (e) {
-      mostrarToast(e.message);
+      mostrarToast(e.message || "Error al guardar el reporte.");
       return;
     }
 
@@ -2527,8 +2683,12 @@ function dijkstra(inicioId, finId, tipo) {
       if (visitados.has(arista.to)) continue;
       let peso = arista.d;
       const penalizacionAguaActiva = arista.inundada ? 18.0 : 0;
+      const esZonaBaja =
+        arista.nivelDem === "zona_baja_orientativa" ||
+        arista.nivelDem === "zona_baja_moderada" ||
+        (arista.riesgoAgua || 0) >= 0.5;
       const penalizacionDEM =
-        hayAlertaLluvia && (arista.riesgoAgua || 0) >= 0.65 ? (arista.riesgoAgua || 0) * 6.5 : 0;
+        hayAlertaLluvia && esZonaBaja ? (arista.riesgoAgua || 0) * 6.5 : 0;
       const penalizacionHidrica = penalizacionAguaActiva + penalizacionDEM;
 
       if (tipo === "directa") {
@@ -2684,7 +2844,7 @@ function renderizarBarraPasoAPaso(pasos) {
 window.compartirWhatsApp = function (nombreDestino, porcentajeSombra, minutos, metros, ahorroTexto = "") {
   const extraAhorro = ahorroTexto ? ` (${ahorroTexto})` : "";
   const linkMapa = construirUrlCompartible();
-  const texto = `SendaVerde America (por Herrgero): Recorrido desde ${origenObj.nombre} hasta ${nombreDestino} (${metros} m - ~${minutos} min - ${porcentajeSombra}% sombra${extraAhorro}). Ver ruta en el mapa: ${linkMapa}`;
+  const texto = `SendaVerde America : Recorrido desde ${origenObj.nombre} hasta ${nombreDestino} (${metros} m - ~${minutos} min - ${porcentajeSombra}% sombra${extraAhorro}). Ver ruta en el mapa: ${linkMapa}`;
   window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank", "noopener,noreferrer");
 };
 
