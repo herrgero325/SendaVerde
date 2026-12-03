@@ -90,6 +90,14 @@ function escapeHTML(str) {
     .replace(/'/g, "&#39;");
 }
 
+// Para IDs que se insertan dentro de onclick="fn('${id}')".
+// escapeHTML NO alcanza ahi: el navegador convierte &#39; de nuevo en ' antes de
+// ejecutar el JS, y una comilla en el ID romperia el string. Dejamos solo
+// caracteres seguros (los IDs del proyecto son alfanumericos con - _ . :).
+function idSeguroJs(id) {
+  return String(id ?? "").replace(/[^A-Za-z0-9_\-.:]/g, "");
+}
+
 function normalizarTexto(str) {
   return String(str || "")
     .toLowerCase()
@@ -385,7 +393,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 async function prepararRespaldoOffline() {
   if ("serviceWorker" in navigator) {
     try {
-      await navigator.serviceWorker.register("sw.js?v=45");
+      await navigator.serviceWorker.register("sw.js?v=46");
     } catch (_) {}
   }
   if ("caches" in window) {
@@ -393,12 +401,12 @@ async function prepararRespaldoOffline() {
       const cache = await caches.open(CACHE_OFFLINE_NAME);
       await cache.addAll([
         "./",
-        "./index.html?v=45",
-        "./style.css?v=45",
-        "./app.js?v=45",
-        "./grafo_america.json?v=45",
-        "./refugios.json?v=45",
-        "./comercios.json?v=45"
+        "./index.html?v=46",
+        "./style.css?v=46",
+        "./app.js?v=46",
+        "./grafo_america.json?v=46",
+        "./refugios.json?v=46",
+        "./comercios.json?v=46"
       ]);
     } catch (_) {}
   }
@@ -1487,9 +1495,9 @@ function estimarTemperaturaPunto(sombraArb, cemento) {
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=45"),
-      fetch("refugios.json?v=45"),
-      fetch("comercios.json?v=45").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=46"),
+      fetch("refugios.json?v=46"),
+      fetch("comercios.json?v=46").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -1672,7 +1680,7 @@ function verificarExpiracionAnegamientos() {
   const edadTxt = formatearEdadReporte(rep.tsReporte || rep.creado || rep.expira - DURACION_ANEGAMIENTO_MS);
   const respaldoTxt = formatearRespaldoVecinos(rep);
   const nivelTxt = NIVELES_AGUA[rep.nivelAgua] || "Agua acumulada";
-  const idSeguro = escapeHTML(rep.aristaId);
+  const idSeguro = idSeguroJs(rep.aristaId);
 
   banner.classList.remove("oculto");
   banner.innerHTML = `
@@ -1991,7 +1999,7 @@ function abrirDrawerLugar(lugar) {
     colabBox.innerHTML = "";
   } else {
     const estado = reportesClimaComercios[lugar.id];
-    const idSeguro = escapeHTML(lugar.id);
+    const idSeguro = idSeguroJs(lugar.id);
     tags.innerHTML = `<span class="tag-item">${
       estado === "si" ? "Climatizado (vecino verificado)" : estado === "no" ? "Sin climatizar" : "Climatizacion sin confirmar"
     }</span>`;
@@ -2062,7 +2070,7 @@ function abrirInspectorCuadra(arista, puntoExacto) {
 
   const alturaEst = estimarAlturaEnPunto(arista, puntoExacto);
   const nombreConAltura = alturaEst ? `${arista.n || "Calle de America"} ~${alturaEst}` : arista.n || "Calle de America";
-  const idSeguro = escapeHTML(arista.id);
+  const idSeguro = idSeguroJs(arista.id);
 
   if (marcadorInspeccion) map.removeLayer(marcadorInspeccion);
   marcadorInspeccion = L.circleMarker(puntoExacto, {

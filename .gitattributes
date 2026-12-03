@@ -1,0 +1,7 @@
+# Normaliza los saltos de linea: evita que git marque archivos como "modificados"
+# solo por la diferencia CRLF (Windows) / LF.
+* text=auto
+*.png binary
+*.jpg binary
+*.gpkg binary
+*.db binary

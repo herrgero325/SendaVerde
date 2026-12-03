@@ -1371,3 +1371,9 @@ body.zoom-cercano .poi-label,
   max-width: calc(100% - 24px);
   text-align: center;
 }
+
+/* Con el zoom del navegador habilitado (accesibilidad), evita el zoom por doble toque en la UI.
+   El mapa de Leaflet maneja sus propios gestos. */
+html, body, button, a, input, select, textarea, label {
+  touch-action: manipulation;
+}

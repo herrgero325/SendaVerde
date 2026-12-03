@@ -1,0 +1,24 @@
+# Entornos y dependencias
+.venv/
+venv/
+node_modules/
+.npm/
+.npm-global/
+.cache/
+.config/
+.local/
+
+# Python
+__pycache__/
+*.pyc
+
+# Secretos y base de datos local (NUNCA versionar: pueden tener emails/hashes de usuarios)
+.env
+.jwt_secret
+*.db
+*.sqlite3
+
+# Sistema / editor
+.DS_Store
+Thumbs.db
+.vscode/

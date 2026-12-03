@@ -1,16 +1,32 @@
-const CACHE_NAME = 'sendaverde-v45';
+const CACHE_NAME = 'sendaverde-v46';
 
+// Las URLs llevan ?v=46 porque asi las pide index.html/app.js (cache.match compara la URL completa).
+// Al subir de version, cambiar el numero aca, en index.html y en app.js (buscar "v=46").
 const CORE_ASSETS = [
   '/',
   '/index.html',
-  '/comercios.json',
-  '/grafo_america.json'
+  '/style.css?v=46',
+  '/app.js?v=46',
+  '/grafo_america.json?v=46',
+  '/refugios.json?v=46',
+  '/comercios.json?v=46',
+  '/manifest.json',
+  '/icons/icon-192.png',
+  '/vendor/leaflet/leaflet.css',
+  '/vendor/leaflet/leaflet.js',
+  '/vendor/leaflet-rotate/leaflet-rotate-src.js',
+  '/vendor/leaflet/images/layers.png',
+  '/vendor/leaflet/images/layers-2x.png',
+  '/vendor/leaflet/images/marker-icon.png',
+  '/vendor/leaflet/images/marker-icon-2x.png',
+  '/vendor/leaflet/images/marker-shadow.png'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(CORE_ASSETS))
+      // allSettled: si un archivo falla (ej. 404) no se cae toda la instalacion del SW
+      .then((cache) => Promise.allSettled(CORE_ASSETS.map((u) => cache.add(u))))
       .then(() => self.skipWaiting())
   );
 });
@@ -67,7 +83,9 @@ self.addEventListener('fetch', (event) => {
 
           return networkResponse;
         })
-        .catch(() => caches.match('/index.html'));
+        .catch(() =>
+          request.mode === 'navigate' ? caches.match('/index.html') : Response.error()
+        );
     })
   );
 });
