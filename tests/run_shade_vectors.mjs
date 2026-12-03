@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { computeShadeAndFreshness } from '../frontend/sendaverde_ui.js';
 
-const vectorsPath = path.resolve(process.cwd(), 'shared/shade_vectors.json');
+const vectorsPath = path.resolve(process.cwd(), 'shared/shared_vectors.json');
 const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
 
 for (const vec of vectors) {

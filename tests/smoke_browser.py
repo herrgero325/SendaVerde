@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Prueba de humo del frontend en Chromium headless (Playwright).
+
+    pip install playwright && playwright install chromium
+    python tests/smoke_browser.py
+
+Sirve web/ aplicando la CSP real de web/_headers (si el codigo necesitara scripts inline,
+esta prueba falla), bloquea internet externo y simula la API. Verifica:
+  1. carga sin errores de JS ni violaciones de CSP, y sin onclick inline
+  2. el ruteo calcula una ruta
+  3. los paneles se cierran con su boton y con Escape (y tienen role="dialog")
+  4. un aporte enviado sin conexion se guarda y se manda solo al volver internet
+  5. si la API esta "despertando" se muestra el aviso y se oculta cuando responde
+"""
+import functools
+import http.server
+import json
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+WEB = ROOT / "web"
+CSP = re.search(r"Content-Security-Policy:\s*(.+)", (WEB / "_headers").read_text(encoding="utf-8")).group(1).strip()
+USUARIO = {"email": "t@t.com", "username": "tester", "token": "tok123", "fecha": 0}
+FALLOS = []
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def servir():
+    h = functools.partial(Handler, directory=str(WEB))
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class ApiFalsa:
+    def __init__(self, health_503=0):
+        self.health_calls, self.health_503, self.posts = 0, health_503, []
+
+    def __call__(self, route, request):
+        path = urlparse(request.url).path
+        if path == "/api/health":
+            self.health_calls += 1
+            if self.health_calls <= self.health_503:
+                return route.fulfill(status=503, body="waking")
+        if path == "/api/auth/me":
+            return route.fulfill(status=200, content_type="application/json",
+                                 body=json.dumps({"email": USUARIO["email"], "username": USUARIO["username"]}))
+        if request.method == "POST":
+            self.posts.append((path, request.headers.get("authorization")))
+        return route.fulfill(status=200, content_type="application/json", body="{}")
+
+
+def pagina(browser, base, api, logueado=False, reloj=None):
+    ctx = browser.new_context(viewport={"width": 390, "height": 800}, service_workers="block")
+    ctx.route(re.compile(r"^https?://(?!127\.0\.0\.1)"), lambda r: r.abort())  # nada de internet real
+    ctx.route("**/api/**", api)
+    if logueado:
+        ctx.add_init_script("localStorage.setItem('sendaverde_usuario', %s)" % json.dumps(json.dumps(USUARIO)))
+    pg = ctx.new_page()
+    pg.errores = []
+    pg.on("pageerror", lambda e: pg.errores.append("pageerror: " + str(e)[:200]))
+    pg.on("console", lambda m: pg.errores.append("csp: " + m.text[:200])
+          if m.type == "error" and "Content Security Policy" in m.text else None)
+    if reloj:
+        pg.clock.set_fixed_time(reloj)
+    pg.goto(base + "/index.html")
+    esperar(pg, "typeof grafo !== 'undefined' && !!grafo && !!grafo.aristas")
+    return ctx, pg
+
+
+def esperar(pg, expr, timeout=15):
+    """Sondea con evaluate (via protocolo). Las esperas por string de Playwright usan eval, que la CSP estricta bloquea."""
+    fin = time.time() + timeout
+    while time.time() < fin:
+        try:
+            if pg.evaluate(expr):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    raise TimeoutError("timeout esperando: " + expr)
+
+
+def chequear(nombre, cond, detalle=""):
+    print(("  OK   " if cond else "  FALLA ") + nombre + (f"  -> {detalle}" if (detalle and not cond) else ""))
+    if not cond:
+        FALLOS.append(nombre)
+
+
+def main():
+    srv = servir()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    with sync_playwright() as p:
+        b = p.chromium.launch()
+
+        print("1) Carga basica")
+        ctx, pg = pagina(b, base, ApiFalsa(), reloj="2026-12-02T15:00:00-03:00")
+        chequear("sin errores de JS ni violaciones de CSP", not pg.errores, pg.errores)
+        chequear("Leaflet y plugin de rotacion cargados", pg.evaluate("typeof L!=='undefined' && typeof L.Map.prototype.setBearing==='function'"))
+        chequear("hay tiles/capas dibujadas", pg.locator(".leaflet-pane").count() > 0)
+        chequear("sin onclick inline en el DOM", pg.locator("[onclick]").count() == 0)
+        chequear("manifest enlazado", pg.locator("link[rel=manifest]").count() == 1)
+
+        print("2) Ruteo")
+        a = pg.evaluate("grafo.aristas[0].c[0]")
+        z = pg.evaluate("grafo.aristas[Math.floor(grafo.aristas.length*0.6)].c[0]")
+        pg.evaluate("([a,z]) => { establecerOrigen('Test A', a[0], a[1]); establecerDestino('Test B', z[0], z[1]); calcularYRutar(false); }", [a, z])
+        pg.wait_for_selector("#burbuja-ruta:not(.oculto)", timeout=8000)
+        txt = pg.inner_text("#burbuja-ruta")
+        chequear("se calcula la ruta y se muestra la tarjeta comparativa", "min" in txt and "Sombra" in txt, txt[:120])
+        print("  RUTA:", " | ".join(txt.split("\n"))[:140])
+        chequear("sin errores tras rutear", not pg.errores, pg.errores)
+        ctx.close()
+
+        print("3) Dialogos")
+        ctx, pg = pagina(b, base, ApiFalsa())
+        pg.evaluate("abrirModalLogin()")
+        chequear("el modal de login se abre", pg.locator("#modal-login-gmail:not(.oculto)").count() == 1)
+        chequear("tiene role=dialog", pg.get_attribute("#modal-login-gmail", "role") == "dialog")
+        chequear("sin onclick inline tras renderizar el modal", pg.locator("[onclick]").count() == 0)
+        pg.click("#modal-login-gmail .btn-close")
+        chequear("cierra con su boton (data-accion)", pg.locator("#modal-login-gmail.oculto").count() == 1)
+        pg.evaluate("abrirModalLogin()")
+        pg.keyboard.press("Escape")
+        chequear("cierra con Escape", pg.locator("#modal-login-gmail.oculto").count() == 1)
+        chequear("sin errores en dialogos", not pg.errores, pg.errores)
+        ctx.close()
+
+        print("4) Cola de aportes sin conexion")
+        api = ApiFalsa()
+        ctx, pg = pagina(b, base, api, logueado=True)
+        ctx.set_offline(True)
+        msg = pg.evaluate("""() => fetchAutenticado(API_BASE + '/api/reportes/sombra', {method:'POST', body:'{"x":1}'})
+                              .then(() => 'sin error').catch(e => e.message)""")
+        chequear("offline: el aporte se encola y avisa al usuario", "guardado" in msg, msg)
+        cola = pg.evaluate("JSON.parse(localStorage.getItem('sendaverde_cola_offline')||'[]').length")
+        chequear("la cola tiene 1 item", cola == 1, cola)
+        chequear("el token NO se guarda en la cola", "tok123" not in pg.evaluate("localStorage.getItem('sendaverde_cola_offline')"))
+        ctx.set_offline(False)
+        pg.evaluate("window.dispatchEvent(new Event('online'))")
+        esperar(pg, "JSON.parse(localStorage.getItem('sendaverde_cola_offline')||'[]').length === 0", 8)
+        envios = [x for x in api.posts if x[0] == "/api/reportes/sombra"]
+        chequear("al volver internet se envia con el token", len(envios) == 1 and envios[0][1] == "Bearer tok123", envios)
+        chequear("sin errores en cola offline", not pg.errores, pg.errores)
+        ctx.close()
+
+        print("5) Servidor despertando")
+        api = ApiFalsa(health_503=1)
+        ctx, pg = pagina(b, base, api)
+        pg.wait_for_selector("#aviso-servidor:not(.oculto)", timeout=6000)
+        chequear("se muestra el aviso mientras la API no responde", True)
+        pg.wait_for_selector("#aviso-servidor.oculto", state="attached", timeout=15000)
+        chequear("el aviso se oculta cuando la API responde", pg.locator("#aviso-servidor.oculto").count() == 1)
+        ctx.close()
+        b.close()
+
+    srv.shutdown()
+    print("\nRESULTADO:", "OK" if not FALLOS else f"{len(FALLOS)} FALLA(S): {FALLOS}")
+    sys.exit(1 if FALLOS else 0)
+
+
+if __name__ == "__main__":
+    main()

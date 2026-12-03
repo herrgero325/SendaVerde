@@ -95,7 +95,7 @@
   <aside id="panel-ajustes" class="floating-modal oculto" aria-label="Ajustes de mapa y sol">
     <div class="modal-header">
       <span class="modal-titulo">Ajustes · America</span>
-      <button class="btn-close" type="button" onclick="cerrarPanelAjustes()">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="cerrarPanelAjustes">Cerrar</button>
     </div>
 
     <div class="ajuste-fila">
@@ -180,7 +180,7 @@
   <section id="modal-resumen-semanal" class="floating-modal oculto" aria-label="Resumen semanal en America">
     <div class="modal-header">
       <span class="modal-titulo">Resumen semanal · America</span>
-      <button class="btn-close" type="button" onclick="cerrarResumenSemanal()">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="cerrarResumenSemanal">Cerrar</button>
     </div>
     <div class="semanal-grid">
       <div class="semanal-col">
@@ -198,7 +198,7 @@
   <div id="panel-noticias-clima" class="panel-noticias-clima oculto">
     <div class="modal-header">
       <span class="modal-titulo">Alertas y Clima en Argentina</span>
-      <button class="btn-close" type="button" onclick="document.getElementById('panel-noticias-clima').classList.add('oculto')">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="ocultarElemento" data-args='["panel-noticias-clima"]'>Cerrar</button>
     </div>
     <div id="alerta-regional-box" class="alerta-regional-box">
       America - Partido de Rivadavia: Sin alerta meteorologica activa.
@@ -212,7 +212,7 @@
   <div id="modal-reporte-agua" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">Reportar calle anegada</span>
-      <button class="btn-close" type="button" onclick="cerrarModalAgua()">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="cerrarModalAgua">Cerrar</button>
     </div>
     <p class="modal-desc">Indica nivel de agua y gravedad observada. Se registra con hora y respaldo vecinal (no es un porcentaje de probabilidad).</p>
     <div class="input-box modal-input-box">
@@ -242,7 +242,7 @@
   <div id="modal-login-gmail" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">Cuenta de Vecino - America</span>
-      <button class="btn-close" type="button" onclick="cerrarModalLogin()">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="cerrarModalLogin">Cerrar</button>
     </div>
     <p class="modal-desc">
       El mapa, las rutas y Emergencias son libres. Crea tu usuario y verifica tu correo para enviar reportes vecinales.
@@ -254,7 +254,7 @@
   <div id="modal-feedback" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">Comentarios y Reporte de Errores</span>
-      <button class="btn-close" type="button" onclick="cerrarModalFeedback()">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="cerrarModalFeedback">Cerrar</button>
     </div>
     <p class="modal-desc">
       Contanos si encontraste algun fallo en el mapa o si tenes una idea para mejorar SendaVerde America.
@@ -268,7 +268,7 @@
       <textarea id="input-feedback-texto" rows="4" maxlength="500" placeholder="Escribi tu comentario, sugerencia o el detalle del error..."></textarea>
       <div id="contador-feedback" class="contador-feedback">0 / 500</div>
     </div>
-    <button id="btn-enviar-feedback" class="btn-ir-aqui" type="button" onclick="enviarFeedbackVecino()">
+    <button id="btn-enviar-feedback" class="btn-ir-aqui" type="button" data-accion="enviarFeedbackVecino">
       Enviar mensaje
     </button>
   </div>
@@ -277,7 +277,7 @@
   <div id="panel-sos" class="floating-modal oculto">
     <div class="modal-header">
       <span class="modal-titulo">Telefonos de Emergencia - America</span>
-      <button class="btn-close" type="button" onclick="document.getElementById('panel-sos').classList.add('oculto')">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="ocultarElemento" data-args='["panel-sos"]'>Cerrar</button>
     </div>
     <div class="sos-grid">
       <a href="tel:107" class="sos-item"><span>Hospital / Ambulancia</span><strong>107</strong></a>
@@ -296,7 +296,7 @@
         <h3 id="drawer-titulo">Lugar</h3>
         <p id="drawer-subtitulo">Categoria</p>
       </div>
-      <button class="btn-close" type="button" onclick="cerrarDrawerDetalle()">Cerrar</button>
+      <button class="btn-close" type="button" data-accion="cerrarDrawerDetalle">Cerrar</button>
     </div>
     <div id="drawer-tags" class="drawer-tags"></div>
     <div id="drawer-colab-clima" class="drawer-colab-box"></div>
@@ -307,7 +307,8 @@
   <div id="inspector-punto" class="floating-modal oculto"></div>
 
   <!-- Toast de mensajes -->
-  <div id="toast-mensaje" class="toast-mensaje oculto"></div>
+  <div id="toast-mensaje" class="toast-mensaje oculto" role="status" aria-live="polite"></div>
+  <div id="aviso-servidor" class="aviso-servidor oculto" role="status" aria-live="polite"></div>
 
   <!-- CONSOLA INFERIOR DE NAVEGACION -->
   <section class="bottom-dock">
@@ -382,6 +383,21 @@
 
   <script src="vendor/leaflet/leaflet.js"></script>
   <script src="vendor/leaflet-rotate/leaflet-rotate-src.js"></script>
-  <script src="app.js?v=46"></script>
+  <script src="js/01-estado.js?v=46"></script>
+  <script src="js/02-utilidades.js?v=46"></script>
+  <script src="js/03-api-y-sesion.js?v=46"></script>
+  <script src="js/04-mapa-paneles-dem.js?v=46"></script>
+  <script src="js/05-geometria-y-urls.js?v=46"></script>
+  <script src="js/06-alertas-clima.js?v=46"></script>
+  <script src="js/07-auth-y-feedback.js?v=46"></script>
+  <script src="js/08-clima-y-sol.js?v=46"></script>
+  <script src="js/09-datos-y-capas.js?v=46"></script>
+  <script src="js/10-anegamientos.js?v=46"></script>
+  <script src="js/11-lugares-y-busqueda.js?v=46"></script>
+  <script src="js/12-inspector-y-gps.js?v=46"></script>
+  <script src="js/13-eventos.js?v=46"></script>
+  <script src="js/14-ruteo.js?v=46"></script>
+  <script src="js/15-accesibilidad.js?v=46"></script>
+  <script src="js/16-arranque.js?v=46"></script>
 </body>
 </html>

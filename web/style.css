@@ -1377,3 +1377,46 @@ body.zoom-cercano .poi-label,
 html, body, button, a, input, select, textarea, label {
   touch-action: manipulation;
 }
+
+/* ---- Aviso de conexion / servidor despertando ---- */
+.aviso-servidor {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  max-width: min(92vw, 460px);
+  z-index: 1400;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 0.84rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+}
+.aviso-servidor.oculto {
+  display: none;
+}
+
+/* ---- Accesibilidad: foco visible y menos movimiento ---- */
+:focus-visible {
+  outline: 3px solid #0284c7;
+  outline-offset: 2px;
+}
+.floating-modal:focus,
+.bottom-drawer:focus,
+.panel-noticias-clima:focus {
+  outline: none; /* el foco programatico al abrir un panel no debe dibujar un recuadro */
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
