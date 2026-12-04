@@ -373,3 +373,21 @@ def test_la_app_no_afirma_que_no_hay_alertas_oficiales():
     for js in (RAIZ / "web" / "js").glob("*.js"):
         assert not re.search(r"sin alertas", js.read_text(encoding="utf-8"), re.I), js.name
     assert not re.search(r"sin alertas?\b", (RAIZ / "web" / "index.html").read_text(encoding="utf-8"), re.I)
+
+
+def test_clave_admin_con_caracteres_no_ascii_no_rompe_con_error_500(client, monkeypatch):
+    monkeypatch.setattr(m, "ADMIN_KEY", "clave\u00a0con-espacio-especial")  # p. ej. pegado con un espacio raro
+    for ruta in ("/api/admin/estado", "/api/admin/logs", "/api/admin/smn"):
+        assert client.get(ruta, headers={"X-Admin-Key": "otra-clave"}).status_code == 403, ruta
+        assert client.get(ruta).status_code == 403, ruta
+
+
+def test_si_una_prueba_del_diagnostico_falla_igual_responde(client, monkeypatch):
+    monkeypatch.setattr(m, "ADMIN_KEY", "clave-admin-de-prueba")
+
+    def roto(etiqueta, url, ua):
+        raise ConnectionResetError("el SMN corto la conexion")
+
+    monkeypatch.setattr(m, "_probar_url_smn", roto)
+    r = client.get("/api/admin/smn", headers={"X-Admin-Key": "clave-admin-de-prueba"})
+    assert r.status_code == 200 and all(p["error"] == "ConnectionResetError" for p in r.json()["pruebas"])

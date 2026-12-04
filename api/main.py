@@ -996,7 +996,10 @@ def _val_count(row) -> int:
 
 
 def exigir_admin(clave: Optional[str]) -> None:
-    if not ADMIN_KEY or not clave or not hmac.compare_digest(clave.strip(), ADMIN_KEY):
+    # Se compara en bytes: hmac.compare_digest con texto falla (error 500) si alguna clave tiene un caracter no ASCII.
+    esperado = ADMIN_KEY.encode("utf-8")
+    recibido = (clave or "").strip().encode("utf-8")
+    if not esperado or not recibido or not hmac.compare_digest(recibido, esperado):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acceso denegado.")
 
 
@@ -1482,7 +1485,11 @@ def _probar_url_smn(etiqueta: str, url: str, user_agent: str) -> dict:
             cuerpo = resp.read(4000)
             resultado.update(estado=resp.status, tipo=resp.headers.get("Content-Type", ""), muestra=cuerpo.decode("utf-8", "replace")[:400])
     except urllib.error.HTTPError as exc:
-        resultado.update(estado=exc.code, error="HTTPError", muestra=exc.read(400).decode("utf-8", "replace"))
+        try:
+            cuerpo = exc.read(400).decode("utf-8", "replace")
+        except Exception:  # el servidor puede cortar la conexion al leer el cuerpo del error
+            cuerpo = ""
+        resultado.update(estado=exc.code, error="HTTPError", muestra=cuerpo)
     except Exception as exc:
         resultado.update(estado=None, error=f"{type(exc).__name__}: {exc}"[:200])
     return resultado
@@ -1494,13 +1501,19 @@ def diagnostico_smn(request: Request, x_admin_key: Optional[str] = Header(defaul
     """Muestra que responde el SMN desde este servidor (el del hosting puede estar bloqueado)."""
     exigir_admin(x_admin_key)
     navegador = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
+    pruebas = []
+    for etiqueta, url, ua in (
+        ("feed actual", SMN_URL_ALERTAS, "SendaVerdeAmerica/1.9.4"),
+        ("feed actual como navegador", SMN_URL_ALERTAS, navegador),
+        ("feed oficial CAP", SMN_URL_CAP, "SendaVerdeAmerica/1.9.4"),
+    ):
+        try:
+            pruebas.append(_probar_url_smn(etiqueta, url, ua))
+        except Exception as exc:  # una prueba que falla no debe tirar el diagnostico entero
+            pruebas.append({"prueba": etiqueta, "url": url, "estado": None, "error": type(exc).__name__})
     return {
         "cache": {"ok": _SMN_CACHE["ok"], "ultimo_error": _SMN_CACHE["error"], "alertas_locales": len(_SMN_CACHE["data"])},
-        "pruebas": [
-            _probar_url_smn("feed actual", SMN_URL_ALERTAS, "SendaVerdeAmerica/1.9.4"),
-            _probar_url_smn("feed actual como navegador", SMN_URL_ALERTAS, navegador),
-            _probar_url_smn("feed oficial CAP", SMN_URL_CAP, "SendaVerdeAmerica/1.9.4"),
-        ],
+        "pruebas": pruebas,
     }
 
 
