@@ -105,7 +105,7 @@ function actualizarBarraEstadoCompacta() {
   const el = document.getElementById("texto-estado-resumen");
   if (!el) return;
   const tempTxt = `${Math.round(tempAmbienteReal)}°`;
-  const alertaTxt = alertaSMNActiva?.texto ? alertaSMNActiva.texto : "sin alertas";
+  const alertaTxt = alertaSMNActiva?.texto ? alertaSMNActiva.texto : "sin avisos";
   el.textContent = `${tempTxt} · ${alertaTxt}`;
 }
 
@@ -123,7 +123,7 @@ function renderizarTarjetaHoyAmerica() {
   const alertaStr =
     alertaSMNActiva && alertaSMNActiva.nivel !== "ninguna"
       ? alertaSMNActiva.texto
-      : "Sin alertas";
+      : "Sin avisos";
 
   resumenEl.textContent = `${tempRed}° · Pico de sol 13:15 h · ${alertaStr}`;
 

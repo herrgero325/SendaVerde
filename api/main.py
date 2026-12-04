@@ -1415,10 +1415,11 @@ def enviar_feedback_vecino(
 
 
 SMN_URL_ALERTAS = "https://ws.smn.gob.ar/alerts/type/AL"
+SMN_URL_CAP = "https://ssl.smn.gob.ar/CAP/AR.php"  # feed oficial CAP registrado por Argentina ante la OMM
 SMN_TTL_OK_S = 120            # con respuesta valida: se consulta al SMN como maximo cada 2 min, sin importar cuantos usuarios haya
 SMN_TTL_ERROR_S = 30          # si fallo: se reintenta a los 30 s
 SMN_MAX_ANTIGUEDAD_S = 30 * 60  # si el SMN deja de responder, no se muestran alertas de mas de 30 min de antiguedad
-_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "data": []}
+_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "data": [], "error": ""}
 _SMN_LOCK = threading.Lock()
 
 # Un alerta es "local" si nombra al partido de Rivadavia, a America o a la zona noroeste de Buenos Aires.
@@ -1463,11 +1464,44 @@ def obtener_alertas_smn_cacheadas() -> list:
         if c["ts"] and ahora - c["ts"] < (SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S):
             return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
         try:
-            c.update(data=_consultar_alertas_smn(), ts=ahora, ok_ts=ahora, ok=True)
+            c.update(data=_consultar_alertas_smn(), ts=ahora, ok_ts=ahora, ok=True, error="")
         except Exception as exc:
-            print(f"[smn] no se pudo consultar las alertas: {type(exc).__name__}")
-            c.update(ts=ahora, ok=False)  # conserva el ultimo dato bueno, que vence a los 30 min
+            detalle = type(exc).__name__ + (f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else "")
+            print(f"[smn] no se pudo consultar las alertas: {detalle}")
+            c.update(ts=ahora, ok=False, error=detalle)  # conserva el ultimo dato bueno, que vence a los 30 min
         return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
+
+
+def _probar_url_smn(etiqueta: str, url: str, user_agent: str) -> dict:
+    """Consulta una URL del SMN y devuelve que paso (solo para el diagnostico de administracion)."""
+    ssl_ctx = ssl.create_default_context() if VERIFY_SMN_SSL else ssl._create_unverified_context()
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    resultado = {"prueba": etiqueta, "url": url}
+    try:
+        with urllib.request.urlopen(req, timeout=8, context=ssl_ctx) as resp:
+            cuerpo = resp.read(4000)
+            resultado.update(estado=resp.status, tipo=resp.headers.get("Content-Type", ""), muestra=cuerpo.decode("utf-8", "replace")[:400])
+    except urllib.error.HTTPError as exc:
+        resultado.update(estado=exc.code, error="HTTPError", muestra=exc.read(400).decode("utf-8", "replace"))
+    except Exception as exc:
+        resultado.update(estado=None, error=f"{type(exc).__name__}: {exc}"[:200])
+    return resultado
+
+
+@app.get("/api/admin/smn")
+@limiter.limit("6/minute")
+def diagnostico_smn(request: Request, x_admin_key: Optional[str] = Header(default=None)):
+    """Muestra que responde el SMN desde este servidor (el del hosting puede estar bloqueado)."""
+    exigir_admin(x_admin_key)
+    navegador = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
+    return {
+        "cache": {"ok": _SMN_CACHE["ok"], "ultimo_error": _SMN_CACHE["error"], "alertas_locales": len(_SMN_CACHE["data"])},
+        "pruebas": [
+            _probar_url_smn("feed actual", SMN_URL_ALERTAS, "SendaVerdeAmerica/1.9.4"),
+            _probar_url_smn("feed actual como navegador", SMN_URL_ALERTAS, navegador),
+            _probar_url_smn("feed oficial CAP", SMN_URL_CAP, "SendaVerdeAmerica/1.9.4"),
+        ],
+    }
 
 
 @app.get("/api/alerta-smn")

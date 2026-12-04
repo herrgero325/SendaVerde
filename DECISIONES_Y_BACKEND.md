@@ -14,6 +14,7 @@
 
 ## Pendientes de producto en el backend
 
+- **El servidor no logra leer las alertas oficiales del SMN** (en los logs de Render: `[smn] no se pudo consultar las alertas: HTTPError`). Mientras no se resuelva, la app solo muestra "avisos estimados" propios y dice **"sin avisos"** (no "sin alertas": no puede afirmar que el SMN no emitió nada). Ver `/api/admin/smn` para saber qué responde el SMN desde Render. Alternativa oficial y documentada: el feed CAP que Argentina registró ante la OMM (`https://ssl.smn.gob.ar/CAP/AR.php`); falta ver su formato real para leerlo.
 - **Alertas del SMN:** no pude ver la respuesta real del feed (mi entorno no accede al SMN), así que el filtro se probó con casos armados. Cuando haya una alerta real para la zona, conviene confirmar que la app la muestre. Se descartaron los partidos vecinos (Trenque Lauquen, Pellegrini, etc.) como criterio: una alerta que no nombra a Rivadavia/América no se muestra.
 - **Los votos de sombra no vencen.** Los árboles cambian con las estaciones y las podas. Conviene que un voto pese menos con el tiempo o que se pueda renovar.
 - **Dar de baja un reporte:** hoy alcanza con un solo vecino a menos de 200 m. ¿Se exige que lo confirmen dos, como para publicar?

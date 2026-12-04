@@ -345,3 +345,31 @@ def test_los_vecinos_corrigen_la_sombra_de_dia_mucho_mas_que_de_noche(client, an
     client.post("/api/reportes/sombra", json={"arista_id": dia, "valor": 0.15}, headers=beto)
     m.invalidar_cache_estado()
     assert client.get("/api/estado").json()["reportesVecinos"][dia] < consenso[dia]
+
+
+def test_diagnostico_del_smn_es_solo_para_admin(client, monkeypatch):
+    monkeypatch.setattr(m, "ADMIN_KEY", "clave-admin-de-prueba")
+    monkeypatch.setattr(m, "_probar_url_smn", lambda etiqueta, url, ua: {"prueba": etiqueta, "url": url, "estado": 403})
+    assert client.get("/api/admin/smn").status_code == 403
+    ok = client.get("/api/admin/smn", headers={"X-Admin-Key": "clave-admin-de-prueba"})
+    assert ok.status_code == 200 and len(ok.json()["pruebas"]) == 3 and "ultimo_error" in ok.json()["cache"]
+
+
+def test_el_error_del_smn_queda_registrado_con_su_codigo(monkeypatch, capsys):
+    import urllib.error
+    valor = [9000.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: valor[0])
+    m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[], error="")
+
+    def prohibido():
+        raise urllib.error.HTTPError(m.SMN_URL_ALERTAS, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(m, "_consultar_alertas_smn", prohibido)
+    assert m.obtener_alertas_smn_cacheadas() == []
+    assert "HTTPError HTTP 403" in capsys.readouterr().out and m._SMN_CACHE["error"] == "HTTPError HTTP 403"
+
+
+def test_la_app_no_afirma_que_no_hay_alertas_oficiales():
+    for js in (RAIZ / "web" / "js").glob("*.js"):
+        assert not re.search(r"sin alertas", js.read_text(encoding="utf-8"), re.I), js.name
+    assert not re.search(r"sin alertas?\b", (RAIZ / "web" / "index.html").read_text(encoding="utf-8"), re.I)

@@ -45,7 +45,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
     } else if (maxCalor >= 35) {
       detectada = { nivel: "amarilla", texto: "Aviso estimado: calor intenso" };
     } else {
-      detectada = { nivel: "ninguna", texto: "sin alertas" };
+      detectada = { nivel: "ninguna", texto: "sin avisos" };
     }
   }
 
@@ -54,7 +54,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
 
   const badgeEl = document.getElementById("clima-alerta-badge");
   if (badgeEl) {
-    badgeEl.textContent = alertaSMNActiva.nivel === "ninguna" ? "Sin alerta" : alertaSMNActiva.texto;
+    badgeEl.textContent = alertaSMNActiva.nivel === "ninguna" ? "Sin avisos" : alertaSMNActiva.texto;
     badgeEl.className = "clima-alerta-pill";
     if (alertaSMNActiva.nivel === "amarilla") badgeEl.classList.add("alerta-amarilla");
     else if (alertaSMNActiva.nivel === "naranja" || alertaSMNActiva.nivel === "roja") badgeEl.classList.add("alerta-roja");
@@ -72,7 +72,7 @@ async function cargarNoticiasClimaticasArgentina() {
     alertaBox.innerHTML = `<strong>America - Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)} (${escapeHTML(lluviaResumen)}).`;
   } else {
     alertaBox.classList.remove("alerta-activa");
-    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin alerta meteorologica activa (${escapeHTML(lluviaResumen)}).`;
+    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin avisos estimados (${escapeHTML(lluviaResumen)}). Las alertas oficiales estan en el mapa del SMN (mas abajo).`;
   }
 
   listaEl.innerHTML = `
