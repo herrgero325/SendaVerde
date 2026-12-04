@@ -80,7 +80,7 @@ Son scripts clásicos que comparten el mismo ámbito global y **se cargan en el 
 | `SENDAVERDE_SECRET_KEY` | Firma de tokens y códigos OTP. **Obligatoria en producción**: si falta, cada deploy invalida todas las sesiones. |
 | `SENDAVERDE_ADMIN_KEY` | Clave de los endpoints `/api/admin/*`. |
 | `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Envío del código de verificación por correo. |
-| `TRUST_PROXY_HEADERS` | `true` para que el límite de tasa use la IP real del vecino (detrás de Render). Con `LOG_PROXY_IPS=true` se imprime en los logs qué IP llega, para verificarlo. |
+| `TRUSTED_PROXY_HOPS` | Cuántos proxies de confianza hay delante de la API (en Render: `2`, Cloudflare + balanceador). Hace que el límite de tasa use la IP real del vecino y no se pueda falsear con `X-Forwarded-For`. Con `LOG_PROXY_IPS=true` se imprime en los logs la cadena de IPs para verificarlo. |
 | `VERIFY_SMN_SSL` | Verificación SSL al consultar el SMN (por defecto `true`). |
 
 La clave de admin viaja **en un header**, nunca en la URL (las URLs quedan en los logs de acceso):

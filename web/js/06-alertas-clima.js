@@ -7,28 +7,20 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
     if (resSMN.ok) {
       const alertas = await resSMN.json();
       if (Array.isArray(alertas) && alertas.length > 0) {
-        const relevante =
-          alertas.find((al) => {
-            const zonasStr = JSON.stringify(al).toLowerCase();
-            return (
-              zonasStr.includes("rivadavia") ||
-              zonasStr.includes("america") ||
-              zonasStr.includes("américa") ||
-              zonasStr.includes("noroeste de buenos aires")
-            );
-          }) || alertas[0];
+        // El servidor ya filtra: solo llegan alertas que nombran a Rivadavia/America/noroeste bonaerense.
+        const relevante = alertas[0];
 
         if (relevante) {
           const tituloRaw = JSON.stringify(relevante).toLowerCase();
           const lvl = Number(relevante.level || 0);
           let nivel = "amarilla";
-          let prefijo = "Alerta amarilla";
+          let prefijo = "Alerta amarilla del SMN";
           if (tituloRaw.includes("roja") || lvl === 5) {
             nivel = "roja";
-            prefijo = "Alerta roja";
+            prefijo = "Alerta roja del SMN";
           } else if (tituloRaw.includes("naranja") || lvl === 4) {
             nivel = "naranja";
-            prefijo = "Alerta naranja";
+            prefijo = "Alerta naranja del SMN";
           }
 
           let fenomeno = "por tormentas";
@@ -45,13 +37,13 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
   if (!detectada) {
     const maxCalor = Math.max(tempAmbienteReal, termicaReal);
     if (weatherCodeReal >= 95 || probTormentaProxima || precip1hMm >= 5.0) {
-      detectada = { nivel: "amarilla", texto: "Alerta amarilla por tormentas" };
+      detectada = { nivel: "amarilla", texto: "Aviso estimado: tormenta probable" };
     } else if (weatherCodeReal === 65 || weatherCodeReal === 82 || precip1hMm >= 2.0) {
-      detectada = { nivel: "amarilla", texto: "Alerta amarilla por lluvias" };
+      detectada = { nivel: "amarilla", texto: "Aviso estimado: lluvia fuerte" };
     } else if (vientoKmh >= 50) {
-      detectada = { nivel: "amarilla", texto: "Alerta amarilla por vientos" };
+      detectada = { nivel: "amarilla", texto: "Aviso estimado: viento fuerte" };
     } else if (maxCalor >= 35) {
-      detectada = { nivel: "amarilla", texto: "Alerta amarilla por calor" };
+      detectada = { nivel: "amarilla", texto: "Aviso estimado: calor intenso" };
     } else {
       detectada = { nivel: "ninguna", texto: "sin alertas" };
     }
@@ -82,28 +74,6 @@ async function cargarNoticiasClimaticasArgentina() {
     alertaBox.classList.remove("alerta-activa");
     alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin alerta meteorologica activa (${escapeHTML(lluviaResumen)}).`;
   }
-
-  try {
-    const resLocal = await fetch(`${API_BASE}/api/alertas-locales?_t=` + Date.now());
-    if (resLocal.ok) {
-      const itemsLocales = await resLocal.json();
-      if (Array.isArray(itemsLocales) && itemsLocales.length > 0) {
-        listaEl.innerHTML = itemsLocales
-          .slice(0, 5)
-          .map((item) => {
-            const linkSeguro = sanitizarUrlExterna(item.url || "https://www.smn.gob.ar/alertas");
-            return `
-              <a class="noticia-item" href="${linkSeguro}" target="_blank" rel="noopener noreferrer">
-                <div class="noticia-titulo">${escapeHTML(item.titulo)}</div>
-                <div class="noticia-meta">${escapeHTML(item.fuente || "SMN / Fuente local")}</div>
-              </a>
-            `;
-          })
-          .join("");
-        return;
-      }
-    }
-  } catch (_) {}
 
   listaEl.innerHTML = `
     <a class="noticia-item" href="https://www.smn.gob.ar/alertas" target="_blank" rel="noopener noreferrer">

@@ -8,7 +8,9 @@ import re
 import secrets
 import sqlite3
 import ssl
+import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -44,7 +46,11 @@ COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "").strip()
 ADMIN_KEY = os.getenv("SENDAVERDE_ADMIN_KEY", "").strip()
-TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in ("1", "true", "yes")
+# Cantidad de proxies de confianza DELANTE de la app que agregan su entrada a X-Forwarded-For.
+# En Render son 2 (Cloudflare + balanceador). Con 0 se usa la IP que informa el servidor.
+# La IP real del vecino es la que queda a esa distancia desde la DERECHA: lo que el cliente
+# escriba a la izquierda del header no cuenta, asi nadie puede inventarse una IP para saltear los limites.
+TRUSTED_PROXY_HOPS = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "0").strip() or 0))
 VERIFY_SMN_SSL = os.getenv("VERIFY_SMN_SSL", "true").strip().lower() in ("1", "true", "yes")
 LOG_PROXY_IPS = os.getenv("LOG_PROXY_IPS", "false").strip().lower() in ("1", "true", "yes")
 
@@ -931,8 +937,10 @@ def obtener_ip_cliente(request: Request) -> str:
         peer = request.client.host if request.client else "unknown"
         if xff:
             print(f"[ip-diag] peer={peer} xff={xff}")
-    if TRUST_PROXY_HEADERS and xff:
-        return xff.split(",")[-1].strip()
+    if TRUSTED_PROXY_HOPS > 0 and xff:
+        partes = [p.strip() for p in xff.split(",") if p.strip()]
+        if len(partes) > TRUSTED_PROXY_HOPS:
+            return partes[-(TRUSTED_PROXY_HOPS + 1)]
     return get_remote_address(request)
 
 
@@ -1406,50 +1414,94 @@ def enviar_feedback_vecino(
     return {"ok": True}
 
 
+SMN_URL_ALERTAS = "https://ws.smn.gob.ar/alerts/type/AL"
+SMN_TTL_OK_S = 120            # con respuesta valida: se consulta al SMN como maximo cada 2 min, sin importar cuantos usuarios haya
+SMN_TTL_ERROR_S = 30          # si fallo: se reintenta a los 30 s
+SMN_MAX_ANTIGUEDAD_S = 30 * 60  # si el SMN deja de responder, no se muestran alertas de mas de 30 min de antiguedad
+_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "data": []}
+_SMN_LOCK = threading.Lock()
+
+# Un alerta es "local" si nombra al partido de Rivadavia, a America o a la zona noroeste de Buenos Aires.
+# Rivadavia y America existen en otras provincias/paises: por eso se exige que el mismo alerta nombre a Buenos Aires,
+# y se descartan los homonimos conocidos (Comodoro Rivadavia, America del Sur, etc.).
+_ALERTA_LOCAL_RE = re.compile(r"\b(rivadavia|america|noroeste (?:de la provincia )?de buenos aires)\b")
+_ALERTA_HOMONIMOS_RE = re.compile(
+    r"comodoro rivadavia|bernardino rivadavia|america (?:del sur|latina|central|del norte)|(?:sud|norte|centro|latino|ibero)america"
+)
+
+
+def _sin_acentos(texto: str) -> str:
+    return unicodedata.normalize("NFD", texto).encode("ascii", "ignore").decode("ascii").lower()
+
+
+def alerta_es_local(alerta) -> bool:
+    texto = _ALERTA_HOMONIMOS_RE.sub(" ", _sin_acentos(json.dumps(alerta, ensure_ascii=False)))
+    coincidencia = _ALERTA_LOCAL_RE.search(texto)
+    if not coincidencia:
+        return False
+    if coincidencia.group(1).startswith("noroeste"):
+        return True
+    return "buenos aires" in texto or "bonaerense" in texto
+
+
+def _consultar_alertas_smn() -> list:
+    ssl_ctx = ssl.create_default_context() if VERIFY_SMN_SSL else ssl._create_unverified_context()
+    req = urllib.request.Request(SMN_URL_ALERTAS, headers={"User-Agent": "SendaVerdeAmerica/1.9.4"})
+    with urllib.request.urlopen(req, timeout=5, context=ssl_ctx) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    items = data if isinstance(data, list) else data.get("alerts", [])
+    return [al for al in items if alerta_es_local(al)]
+
+
+def obtener_alertas_smn_cacheadas() -> list:
+    c = _SMN_CACHE
+    ttl = SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S
+    if c["ts"] and time.monotonic() - c["ts"] < ttl:
+        return c["data"] if time.monotonic() - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
+    with _SMN_LOCK:  # una sola consulta al SMN a la vez, aunque lleguen muchos usuarios juntos
+        ahora = time.monotonic()
+        if c["ts"] and ahora - c["ts"] < (SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S):
+            return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
+        try:
+            c.update(data=_consultar_alertas_smn(), ts=ahora, ok_ts=ahora, ok=True)
+        except Exception as exc:
+            print(f"[smn] no se pudo consultar las alertas: {type(exc).__name__}")
+            c.update(ts=ahora, ok=False)  # conserva el ultimo dato bueno, que vence a los 30 min
+        return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
+
+
 @app.get("/api/alerta-smn")
 @limiter.limit("30/minute")
 def proxy_alerta_smn(request: Request):
-    urls_smn = [
-        "https://ws.smn.gob.ar/map_items/weather",
-        "https://ws.smn.gob.ar/alerts/type/AL",
-    ]
-    palabras_clave = (
-        "rivadavia",
-        "america",
-        "américa",
-        "noroeste de buenos aires",
-        "trenque lauquen",
-        "general villegas",
-        "carlos tejedor",
-        "pellegrini",
-    )
-    ssl_ctx = ssl.create_default_context() if VERIFY_SMN_SSL else ssl._create_unverified_context()
+    return obtener_alertas_smn_cacheadas()
 
-    for url in urls_smn:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "SendaVerdeAmerica/1.9.4"},
-            )
-            with urllib.request.urlopen(req, timeout=6, context=ssl_ctx) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                items = data if isinstance(data, list) else data.get("alerts", [])
-                filtradas = [
-                    al
-                    for al in items
-                    if any(k in json.dumps(al, ensure_ascii=False).lower() for k in palabras_clave)
-                ]
-                if filtradas:
-                    return filtradas
-        except Exception:
-            continue
 
-    return []
+ESTADO_TTL_S = 5.0  # con muchos usuarios a la vez, la base se consulta como maximo cada 5 s
+_ESTADO_CACHE = {"ts": 0.0, "data": None}
+_ESTADO_LOCK = threading.Lock()
+
+
+def invalidar_cache_estado() -> None:
+    """Se llama despues de cada escritura: quien reporta ve su cambio al instante."""
+    _ESTADO_CACHE["data"] = None
 
 
 @app.get("/api/estado")
 @limiter.limit("60/minute")
 def obtener_estado(request: Request):
+    c = _ESTADO_CACHE
+    if c["data"] is not None and time.monotonic() - c["ts"] < ESTADO_TTL_S:
+        return c["data"]
+    with _ESTADO_LOCK:  # si llegan 100 juntos, uno solo arma la respuesta y los demas la reutilizan
+        if c["data"] is not None and time.monotonic() - c["ts"] < ESTADO_TTL_S:
+            return c["data"]
+        inicio = time.monotonic()
+        data = _construir_estado()
+        c["data"], c["ts"] = data, inicio
+        return data
+
+
+def _construir_estado() -> dict:
     ahora_ms = int(time.time() * 1000)
     limite_limpieza = ahora_ms - MARGEN_PURGA_MS
 
@@ -1639,6 +1691,7 @@ def reportar_agua(
             ahora_ms,
         )
 
+    invalidar_cache_estado()
     return {
         "ok": True,
         "expira": expira_final,
@@ -1729,6 +1782,7 @@ def confirmar_anegamiento(
             usuario,
             ahora_ms,
         )
+    invalidar_cache_estado()
     return {
         "ok": True,
         "expira": nuevo_expira,
@@ -1772,6 +1826,7 @@ def marcar_bajo_agua(
             usuario,
             ahora_ms,
         )
+    invalidar_cache_estado()
     return {"ok": True}
 
 
@@ -1804,6 +1859,7 @@ def reportar_clima(
             usuario,
             ahora_ms,
         )
+    invalidar_cache_estado()
     return {"ok": True}
 
 
@@ -1875,6 +1931,7 @@ def reportar_sombra(
             ahora_ms,
         )
 
+    invalidar_cache_estado()
     return {
         "ok": True,
         "copa_base": copa_consenso,

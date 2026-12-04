@@ -208,3 +208,140 @@ def test_admin_solo_con_header(client, monkeypatch):
 def test_endpoints_de_tormentas_ya_no_existen(client):
     assert client.get("/api/storms").status_code == 404
     assert client.get("/api/storms/summary").status_code == 404
+
+
+# ---------------- IP del cliente (limite de tasa) ----------------
+def _pedido(xff):
+    from starlette.requests import Request
+    return Request({"type": "http", "method": "GET", "path": "/", "query_string": b"",
+                    "headers": [(b"x-forwarded-for", xff.encode())], "client": ("10.0.0.1", 1234)})
+
+
+def test_ip_del_cliente_no_se_puede_falsear_con_x_forwarded_for(monkeypatch):
+    cadena_real = "186.141.137.9, 172.71.147.51, 10.193.141.150"  # cliente, Cloudflare, Render (log real)
+    monkeypatch.setattr(m, "TRUSTED_PROXY_HOPS", 2)
+    assert m.obtener_ip_cliente(_pedido(cadena_real)) == "186.141.137.9"
+    assert m.obtener_ip_cliente(_pedido("9.9.9.9, " + cadena_real)) == "186.141.137.9"  # IP inventada: se ignora
+    assert m.obtener_ip_cliente(_pedido("1.1.1.1, 2.2.2.2, 3.3.3.3, " + cadena_real)) == "186.141.137.9"
+
+
+def test_sin_proxies_configurados_se_usa_la_ip_del_servidor(monkeypatch):
+    monkeypatch.setattr(m, "TRUSTED_PROXY_HOPS", 0)
+    assert m.obtener_ip_cliente(_pedido("9.9.9.9, 8.8.8.8")) == "10.0.0.1"
+
+
+# ---------------- alertas del SMN ----------------
+@pytest.mark.parametrize("alerta, esperado", [
+    ({"title": "Alerta amarilla por tormentas", "zones": ["Buenos Aires: Rivadavia, Trenque Lauquen"]}, True),
+    ({"title": "Alerta", "zones": ["Buenos Aires: América"]}, True),
+    ({"title": "Alerta naranja", "zones": ["Noroeste de la provincia de Buenos Aires"]}, True),
+    ({"title": "Alerta", "zones": ["Chubut: Comodoro Rivadavia"]}, False),            # homonimo en otra provincia
+    ({"title": "Alerta", "zones": ["Salta: Rivadavia"]}, False),                        # Rivadavia sin Buenos Aires
+    ({"title": "Tormenta en el centro y norte de América del Sur"}, False),            # no es el pueblo
+    ({"title": "Alerta", "zones": ["Chubut: Comodoro Rivadavia", "Buenos Aires: Rivadavia"]}, True),  # lista mixta
+    ({"station": "Comodoro Rivadavia Aero", "temp": 21.0}, False),                       # registro de clima, no alerta
+    ({"title": "Alerta", "zones": ["Mendoza: Capital"]}, False),
+])
+def test_filtro_de_alertas_locales(alerta, esperado):
+    assert m.alerta_es_local(alerta) is esperado
+
+
+def _reloj(monkeypatch, valor):
+    monkeypatch.setattr(m.time, "monotonic", lambda: valor[0])
+
+
+def test_smn_se_consulta_una_vez_aunque_entren_muchos_usuarios(monkeypatch):
+    valor = [1000.0]
+    _reloj(monkeypatch, valor)
+    m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
+    llamadas = []
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: llamadas.append(1) or [{"title": "Rivadavia, Buenos Aires"}])
+    for _ in range(100):
+        assert m.obtener_alertas_smn_cacheadas() == [{"title": "Rivadavia, Buenos Aires"}]
+    assert len(llamadas) == 1
+    valor[0] += m.SMN_TTL_OK_S + 1                      # pasa el tiempo de validez: se vuelve a consultar
+    m.obtener_alertas_smn_cacheadas()
+    assert len(llamadas) == 2
+
+
+def test_smn_caido_no_deja_alertas_viejas_para_siempre(monkeypatch):
+    valor = [5000.0]
+    _reloj(monkeypatch, valor)
+    m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: [{"title": "Rivadavia, Buenos Aires"}])
+    assert m.obtener_alertas_smn_cacheadas()                     # hay alerta
+    def caido():
+        raise TimeoutError("SMN no responde")
+    monkeypatch.setattr(m, "_consultar_alertas_smn", caido)
+    valor[0] += m.SMN_TTL_OK_S + 1
+    assert m.obtener_alertas_smn_cacheadas()                     # SMN caido: se conserva el ultimo dato bueno...
+    valor[0] += m.SMN_MAX_ANTIGUEDAD_S + 1
+    assert m.obtener_alertas_smn_cacheadas() == []               # ...pero vence a los 30 min: nunca una alerta vieja
+
+
+def test_el_endpoint_del_smn_devuelve_lista(client, monkeypatch):
+    m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: [])
+    r = client.get("/api/alerta-smn")
+    assert r.status_code == 200 and r.json() == []
+
+
+# ---------------- cache de /api/estado ----------------
+def test_estado_se_arma_una_vez_por_ventana_y_un_reporte_se_ve_al_instante(client, ana, monkeypatch):
+    m.invalidar_cache_estado()
+    construidas = []
+    original = m._construir_estado
+    monkeypatch.setattr(m, "_construir_estado", lambda: construidas.append(1) or original())
+    for _ in range(50):
+        assert client.get("/api/estado").status_code == 200
+    assert len(construidas) == 1                                 # 50 usuarios, 1 consulta a la base
+    aid, c = calles(60)[40]
+    r = client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 20)), headers=ana)
+    assert r.status_code == 200
+    activos = client.get("/api/estado").json()["reportesAnegamientosActivos"]
+    assert any(a["aristaId"] == aid for a in activos)            # el reporte aparece de inmediato (cache invalidada)
+    assert len(construidas) == 2
+
+
+# ---------------- contrato: toda ruta que llama el frontend existe ----------------
+def test_toda_ruta_que_llama_el_frontend_existe_en_el_servidor():
+    patrones = [re.compile("^" + re.sub(r"\{[^}]+\}", "[^/]+", r.path) + "$") for r in m.app.routes if r.path.startswith("/api")]
+    llamadas = set()
+    for js in (RAIZ / "web" / "js").glob("*.js"):
+        for mt in re.finditer(r"(?:`\$\{API_BASE\}|API_BASE \+ [\"'])(/api/[^`\"'?]*)", js.read_text(encoding="utf-8")):
+            llamadas.add(re.sub(r"\$\{[^}]+\}", "x", mt.group(1)))
+    assert llamadas, "no se encontraron llamadas a la API en el frontend (cambio el formato?)"
+    faltan = sorted(r for r in llamadas if not any(p.match(r) for p in patrones))
+    assert not faltan, f"el frontend llama a rutas que el servidor no tiene: {faltan}"
+
+
+# ---------------- la promesa del proyecto: los vecinos corrigen la sombra ----------------
+def test_los_vecinos_corrigen_la_sombra_de_dia_mucho_mas_que_de_noche(client, ana, beto, monkeypatch):
+    from datetime import datetime as dt_real
+
+    class Reloj(dt_real):
+        ahora = None
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.ahora
+
+    monkeypatch.setattr(m, "datetime", Reloj)
+    arboladas = [aid for aid, info in m.ARISTAS_VALIDAS.items() if float(info.get("s", 0)) >= 0.8][:2]
+    dia, noche = arboladas
+    base_dia, base_noche = float(m.ARISTAS_VALIDAS[dia]["s"]), float(m.ARISTAS_VALIDAS[noche]["s"])
+
+    Reloj.ahora = dt_real(2026, 12, 2, 12, 30, tzinfo=m.TZ_AR)
+    assert client.post("/api/reportes/sombra", json={"arista_id": dia, "valor": 0.15}, headers=ana).status_code == 200
+    Reloj.ahora = dt_real(2026, 12, 2, 23, 0, tzinfo=m.TZ_AR)
+    assert client.post("/api/reportes/sombra", json={"arista_id": noche, "valor": 0.15}, headers=ana).status_code == 200
+
+    m.invalidar_cache_estado()
+    consenso = client.get("/api/estado").json()["reportesVecinos"]
+    assert consenso[dia] < base_dia - 0.25, "un vecino que dice 'menos sombra' de dia tiene que mover el valor de forma visible"
+    assert base_noche - consenso[noche] < 0.1, "de noche nadie puede juzgar la sombra: el voto pesa mucho menos"
+    # un segundo vecino que coincide sigue bajando el valor
+    Reloj.ahora = dt_real(2026, 12, 2, 12, 30, tzinfo=m.TZ_AR)
+    client.post("/api/reportes/sombra", json={"arista_id": dia, "valor": 0.15}, headers=beto)
+    m.invalidar_cache_estado()
+    assert client.get("/api/estado").json()["reportesVecinos"][dia] < consenso[dia]

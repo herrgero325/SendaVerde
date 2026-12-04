@@ -7,10 +7,15 @@
 - **Un solo vocabulario de niveles de agua**, el del servidor. Antes la app y la API usaban nombres distintos y todo reporte de agua fallaba con error 422. Un test de contrato lo vigila.
 - **Un reporte nuevo nunca baja la gravedad** ya publicada en una cuadra (orden: cubre el cordón < pasa el tobillo < no pasa un auto < no se cruza a pie).
 - **Código eliminado:** `backend/`, `shared/`, `frontend/sendaverde_ui.js`, los endpoints `/api/storms*` (nadie los usaba y cualquier vecino podía escribir en ellos), los envíos por Gmail SMTP y Resend (con Brevo configurado nunca se ejecutaban) y campos que el servidor recibía y descartaba.
+- **Los vecinos corrigen al sistema.** Cada vecino tiene un voto por cuadra. El voto se traduce según dónde está el sol en ese momento (la mañana y la tarde son comparables) y se mezcla con la estimación satelital, que pesa como 1,5 votos. De día, un solo vecino que dice "menos sombra" baja el valor de 100% a ~68%, y con 3 vecinos queda en ~44%. De noche el voto pesa 10 veces menos. Un test lo vigila.
+- **Alertas.** Solo se consulta el feed de alertas del SMN (antes se consultaba también el de clima actual, que no son alertas), con filtro estricto: debe nombrar a Rivadavia, América o el noroeste bonaerense, y a Buenos Aires, descartando homónimos (Comodoro Rivadavia, América del Sur, etc.). Se consulta como máximo cada 2 minutos, sin importar cuántos usuarios haya, y una alerta no se muestra si el último dato bueno tiene más de 30 minutos. Los avisos que calcula la propia app con el clima (calor desde 35 °C, lluvia, viento) ya no se llaman "Alerta amarilla": se muestran como **"Aviso estimado"**, para no confundirlos con el sistema oficial.
+- **Carga.** `/api/estado` se arma una vez cada 5 segundos aunque lo pidan muchos a la vez, y se renueva al instante cuando alguien reporta. Con 60 usuarios simultáneos pasó de 72 a 342 pedidos por segundo.
 - **Administración por header** (`X-Admin-Key`). `/api/health` es público y mínimo; el detalle quedó en `/api/admin/estado`.
 
 ## Pendientes de producto en el backend
 
+- **Alertas del SMN:** no pude ver la respuesta real del feed (mi entorno no accede al SMN), así que el filtro se probó con casos armados. Cuando haya una alerta real para la zona, conviene confirmar que la app la muestre. Se descartaron los partidos vecinos (Trenque Lauquen, Pellegrini, etc.) como criterio: una alerta que no nombra a Rivadavia/América no se muestra.
+- **Los votos de sombra no vencen.** Los árboles cambian con las estaciones y las podas. Conviene que un voto pese menos con el tiempo o que se pueda renovar.
 - **Dar de baja un reporte:** hoy alcanza con un solo vecino a menos de 200 m. ¿Se exige que lo confirmen dos, como para publicar?
 - **Mejoras parciales del agua:** si el nivel baja de "no pasa un auto" a "cubre el cordón", hoy el mapa mantiene el más grave hasta que vence el reporte (30 min sin confirmaciones). ¿Se admite bajar el nivel con la confirmación de dos vecinos?
 - **Confirmación por nombre de calle:** dos reportes en cuadras distintas con el mismo nombre de calle se "confirman" entre sí. Conviene acotarlo a cuadras cercanas.
