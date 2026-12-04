@@ -217,7 +217,7 @@ function configurarEventos() {
 
   document.getElementById("btn-confirmar-agua").addEventListener("click", async () => {
     const dir = document.getElementById("input-dir-agua").value;
-    const nivelSel = document.getElementById("select-nivel-agua")?.value || "cubre_cordon";
+    const nivelSel = document.getElementById("select-nivel-agua")?.value || "cubre_el_cordon";
     const fotoUrl = document.getElementById("preview-foto-agua")?.dataset?.fotoUrl || null;
     const encontrado = await geocodificarDireccionAmerica(dir);
     if (encontrado) {

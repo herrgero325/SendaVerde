@@ -11,6 +11,7 @@ esta prueba falla), bloquea internet externo y simula la API. Verifica:
   3. los paneles se cierran con su boton y con Escape (y tienen role="dialog")
   4. un aporte enviado sin conexion se guarda y se manda solo al volver internet
   5. si la API esta "despertando" se muestra el aviso y se oculta cuando responde
+  6. el reporte de agua exige GPS, respeta el radio de 200 m y envia el vocabulario del servidor
 """
 import functools
 import http.server
@@ -50,7 +51,7 @@ def servir():
 
 class ApiFalsa:
     def __init__(self, health_503=0):
-        self.health_calls, self.health_503, self.posts = 0, health_503, []
+        self.health_calls, self.health_503, self.posts, self.bodies = 0, health_503, [], {}
 
     def __call__(self, route, request):
         path = urlparse(request.url).path
@@ -63,11 +64,13 @@ class ApiFalsa:
                                  body=json.dumps({"email": USUARIO["email"], "username": USUARIO["username"]}))
         if request.method == "POST":
             self.posts.append((path, request.headers.get("authorization")))
+            self.bodies[path] = request.post_data
         return route.fulfill(status=200, content_type="application/json", body="{}")
 
 
-def pagina(browser, base, api, logueado=False, reloj=None):
-    ctx = browser.new_context(viewport={"width": 390, "height": 800}, service_workers="block")
+def pagina(browser, base, api, logueado=False, reloj=None, gps=None):
+    opciones = {"permissions": ["geolocation"], "geolocation": {"latitude": gps[0], "longitude": gps[1]}} if gps else {}
+    ctx = browser.new_context(viewport={"width": 390, "height": 800}, service_workers="block", **opciones)
     ctx.route(re.compile(r"^https?://(?!127\.0\.0\.1)"), lambda r: r.abort())  # nada de internet real
     ctx.route("**/api/**", api)
     if logueado:
@@ -97,8 +100,8 @@ def esperar(pg, expr, timeout=15):
     raise TimeoutError("timeout esperando: " + expr)
 
 
-def chequear(nombre, cond, detalle=""):
-    print(("  OK   " if cond else "  FALLA ") + nombre + (f"  -> {detalle}" if (detalle and not cond) else ""))
+def chequear(nombre, cond, detalle=None):
+    print(("  OK   " if cond else "  FALLA ") + nombre + (f"  -> {detalle!r}" if (detalle is not None and not cond) else ""))
     if not cond:
         FALLOS.append(nombre)
 
@@ -167,6 +170,44 @@ def main():
         chequear("se muestra el aviso mientras la API no responde", True)
         pg.wait_for_selector("#aviso-servidor.oculto", state="attached", timeout=15000)
         chequear("el aviso se oculta cuando la API responde", pg.locator("#aviso-servidor.oculto").count() == 1)
+        ctx.close()
+
+        print("6) Reporte de agua: GPS obligatorio y radio de 200 m")
+        # punto a ~10 m de la cuadra (hacia afuera del primer vertice) y otro a ~2 km
+        tmp_ctx, tmp_pg = pagina(b, base, ApiFalsa())
+        c0 = tmp_pg.evaluate("grafo.aristas[0].c")
+        lejos = tmp_pg.evaluate("grafo.aristas[Math.floor(grafo.aristas.length*0.7)].c[0]")
+        tmp_ctx.close()
+        cerca = [c0[0][0] + 0.00005, c0[0][1]]
+        flujo = "registrarReporteAnegamiento('Calle de prueba', %s, 'no_pasa_un_auto')" % json.dumps(c0[0])
+
+        api = ApiFalsa()
+        ctx, pg = pagina(b, base, api, logueado=True, gps=cerca)
+        pg.evaluate(flujo)
+        for _ in range(40):
+            if "/api/reportes/agua" in api.bodies:
+                break
+            pg.wait_for_timeout(250)  # time.sleep no procesa eventos de red en la API sincrona de Playwright
+        enviado = json.loads(api.bodies.get("/api/reportes/agua") or "{}")
+        chequear("con GPS cerca se envia el reporte con GPS y el nivel del servidor",
+                 enviado.get("nivel_agua") == "no_pasa_un_auto" and abs((enviado.get("gps_lat") or 0) - cerca[0]) < 1e-6, enviado)
+        chequear("sin errores en el reporte de agua", not pg.errores, pg.errores)
+        ctx.close()
+
+        api = ApiFalsa()
+        ctx, pg = pagina(b, base, api, logueado=True, gps=lejos)
+        pg.evaluate(flujo)
+        pg.wait_for_timeout(2000)
+        toast = pg.inner_text("#toast-mensaje")
+        chequear("con GPS lejos NO se envia nada y se avisa", "/api/reportes/agua" not in api.bodies and "200 m" in toast, toast)
+        ctx.close()
+
+        api = ApiFalsa()
+        ctx, pg = pagina(b, base, api, logueado=True)  # sin permiso de ubicacion
+        pg.evaluate(flujo)
+        pg.wait_for_timeout(2000)
+        toast = pg.inner_text("#toast-mensaje")
+        chequear("sin GPS NO se envia nada y se pide activar la ubicacion", "/api/reportes/agua" not in api.bodies and "ubicacion" in toast, toast)
         ctx.close()
         b.close()
 

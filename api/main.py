@@ -6,7 +6,6 @@ import math
 import os
 import re
 import secrets
-import smtplib
 import sqlite3
 import ssl
 import time
@@ -14,7 +13,6 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime
-from email.message import EmailMessage
 from pathlib import Path
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
@@ -45,10 +43,6 @@ COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "").strip()
-SMTP_USER = os.getenv("SMTP_USER", "").strip()
-SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
-RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
-RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "SendaVerde América <onboarding@resend.dev>").strip()
 ADMIN_KEY = os.getenv("SENDAVERDE_ADMIN_KEY", "").strip()
 TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in ("1", "true", "yes")
 VERIFY_SMN_SSL = os.getenv("VERIFY_SMN_SSL", "true").strip().lower() in ("1", "true", "yes")
@@ -63,6 +57,7 @@ VENTANA_REENVIO_OTP_MS = 3600 * 1000
 UMBRAL_BACKOFF_LOGIN = 5
 PBKDF2_ITERATIONS = 600_000
 DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000
+RADIO_MAX_REPORTE_METROS = 200.0         # el vecino debe estar a menos de esto de la cuadra (GPS) para reportar/confirmar/dar de baja
 MAX_VIDA_ANEGAMIENTO_MS = 3 * 3600 * 1000
 MARGEN_PURGA_MS = 15 * 60 * 1000
 VENTANA_DEDUP_HISTORIAL_MS = 6 * 3600 * 1000
@@ -83,11 +78,21 @@ ETIQUETAS_NIVEL_AGUA: dict[str, str] = {
     "no_pasa_un_auto": "No pasa un auto",
 }
 
+# De menor a mayor gravedad. Un reporte nuevo nunca puede bajar la gravedad ya publicada de una cuadra.
 SEVERIDAD_NIVEL_AGUA: dict[str, int] = {
-    "no_se_cruza_a_pie": 1,
-    "cubre_el_cordon": 2,
-    "pasa_el_tobillo": 3,
-    "no_pasa_un_auto": 4,
+    "cubre_el_cordon": 1,
+    "pasa_el_tobillo": 2,
+    "no_pasa_un_auto": 3,
+    "no_se_cruza_a_pie": 4,
+}
+
+# Nombres que enviaba el frontend antes de unificar vocabulario; se siguen aceptando por si
+# algun celular tiene en cache una version vieja de la app.
+NIVEL_AGUA_ALIAS: dict[str, str] = {
+    "cubre_cordon": "cubre_el_cordon",
+    "pasa_tobillo": "pasa_el_tobillo",
+    "no_cruza_pie": "no_se_cruza_a_pie",
+    "no_pasa_auto": "no_pasa_un_auto",
 }
 
 BOUNDS_AMERICA = {
@@ -185,6 +190,9 @@ def verificar_password(password: str, hash_guardado: str, salt_hex: str) -> bool
     return hmac.compare_digest(dk_hex, hash_guardado)
 
 
+_HASH_FALSO, _SAL_FALSA = hashear_password("sendaverde-costo-constante")
+
+
 def hashear_otp(email: str, codigo: str) -> str:
     msg = f"{email.lower()}:{codigo}".encode("utf-8")
     return hmac.new(OTP_SECRET_KEY, msg, hashlib.sha256).hexdigest()
@@ -252,68 +260,6 @@ def enviar_codigo_verificacion(email_destino: str, username: str, codigo: str) -
             raise HTTPException(
                 status_code=502,
                 detail="Error de red al conectar con Brevo API. Intentá de nuevo en unos segundos.",
-            ) from e
-
-    if SMTP_USER and SMTP_APP_PASSWORD:
-        msg = EmailMessage()
-        msg["Subject"] = asunto
-        msg["From"] = f"SendaVerde América <{SMTP_USER}>"
-        msg["To"] = email_destino
-        msg.set_content(texto_plano)
-        msg.add_alternative(html_body, subtype="html")
-
-        try:
-            ctx = ssl.create_default_context()
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12, context=ctx) as server:
-                server.login(SMTP_USER, SMTP_APP_PASSWORD)
-                server.send_message(msg)
-            return
-        except smtplib.SMTPAuthenticationError as e:
-            raise HTTPException(
-                status_code=502,
-                detail="Error de autenticación con Gmail SMTP. Revisá SMTP_USER y SMTP_APP_PASSWORD en Render.",
-            ) from e
-        except Exception as e:
-            raise HTTPException(
-                status_code=502,
-                detail="No se pudo enviar el correo vía Gmail SMTP. Intentá de nuevo en unos segundos.",
-            ) from e
-
-    if RESEND_API_KEY:
-        payload = json.dumps(
-            {
-                "from": RESEND_FROM_EMAIL,
-                "to": [email_destino],
-                "subject": asunto,
-                "html": html_body,
-            }
-        ).encode("utf-8")
-
-        req = urllib.request.Request(
-            "https://api.resend.com/emails",
-            data=payload,
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {RESEND_API_KEY}",
-                "Content-Type": "application/json",
-                "User-Agent": "SendaVerdeAmerica/1.9.4",
-            },
-        )
-
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                if resp.status not in (200, 201):
-                    raise HTTPException(status_code=502, detail="No se pudo enviar el correo de verificación.")
-            return
-        except urllib.error.HTTPError as e:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Error al enviar el código por correo ({e.code}). Revisá el remitente configurado.",
-            ) from e
-        except Exception as e:
-            raise HTTPException(
-                status_code=502,
-                detail="Error de red al conectar con el proveedor de correo.",
             ) from e
 
     raise HTTPException(
@@ -546,22 +492,6 @@ def init_db() -> None:
 
         db.execute(
             f"""
-            CREATE TABLE IF NOT EXISTS storm_events (
-                id {pk_auto},
-                nombre TEXT NOT NULL,
-                lluvia_mm REAL NOT NULL DEFAULT 0.0,
-                predijo_probable INTEGER NOT NULL DEFAULT 0,
-                inundo_real INTEGER NOT NULL DEFAULT 0,
-                reportes_vecinos INTEGER NOT NULL DEFAULT 0,
-                reportes_confirmados INTEGER NOT NULL DEFAULT 0,
-                iniciado_ms {bigint_type} NOT NULL,
-                finalizado_ms {bigint_type} DEFAULT 0
-            )
-            """
-        )
-
-        db.execute(
-            f"""
             CREATE TABLE IF NOT EXISTS logs_reportes (
                 id {pk_auto},
                 tipo TEXT NOT NULL,
@@ -599,6 +529,52 @@ def distancia_metros(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     dl = math.radians(lon2 - lon1)
     a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
     return 2.0 * r_tierra * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def punto_mas_cercano_en_polilinea(lat: float, lon: float, coords: list) -> tuple[float, tuple[float, float]]:
+    """(distancia_m, (lat, lon)) del punto de la cuadra mas cercano a (lat, lon). coords = [[lat, lon], ...]."""
+    if not coords:
+        return math.inf, (lat, lon)
+    ky = 110_540.0
+    kx = 111_320.0 * math.cos(math.radians(lat))
+    pts = [(float(c[0]), float(c[1])) for c in coords]
+    tramos = list(zip(pts, pts[1:])) or [(pts[0], pts[0])]
+    mejor_d, mejor_p = math.inf, pts[0]
+    for (la1, lo1), (la2, lo2) in tramos:
+        x1, y1 = (lo1 - lon) * kx, (la1 - lat) * ky
+        x2, y2 = (lo2 - lon) * kx, (la2 - lat) * ky
+        dx, dy = x2 - x1, y2 - y1
+        largo2 = dx * dx + dy * dy
+        u = 0.0 if largo2 == 0 else max(0.0, min(1.0, -(x1 * dx + y1 * dy) / largo2))
+        px, py = x1 + u * dx, y1 + u * dy
+        d = math.hypot(px, py)
+        if d < mejor_d:
+            mejor_d, mejor_p = d, (lat + py / ky, lon + px / kx)
+    return mejor_d, (round(mejor_p[0], 6), round(mejor_p[1], 6))
+
+
+def exigir_cercania_a_cuadra(
+    arista_id: str, gps_lat: Optional[float], gps_lon: Optional[float]
+) -> tuple[float, tuple[float, float]]:
+    """Exige GPS y que el vecino este a <= RADIO_MAX_REPORTE_METROS de la cuadra.
+    Devuelve (distancia_m, punto_de_la_cuadra_mas_cercano); ese punto lo calcula el servidor."""
+    info = ARISTAS_VALIDAS.get(arista_id)
+    if not info:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="La cuadra indicada no pertenece al grafo de América.")
+    if gps_lat is None or gps_lon is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Para reportar necesitamos tu ubicación (GPS). Activá el permiso de ubicación y probá de nuevo: así evitamos reportes falsos.",
+        )
+    if not (-90.0 <= gps_lat <= 90.0 and -180.0 <= gps_lon <= 180.0):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Ubicación GPS inválida.")
+    distancia, punto = punto_mas_cercano_en_polilinea(gps_lat, gps_lon, info["c"])
+    if distancia > RADIO_MAX_REPORTE_METROS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Estás a unos {int(round(distancia, -1))} m de esa cuadra. Para reportar o confirmar tenés que estar a menos de {int(RADIO_MAX_REPORTE_METROS)} m.",
+        )
+    return distancia, punto
 
 
 def _normalizar_calle(calle: Optional[str]) -> str:
@@ -689,36 +665,6 @@ def limpiar_texto(valor: str, max_len: int = 80) -> str:
     sin_tags = re.sub(r"<[^>]*>", "", valor or "")
     limpio = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", "", sin_tags).strip()
     return limpio[:max_len]
-
-
-def calcular_sombra_y_frescura_unificada(
-    *,
-    az_deg: float,
-    solar_alt_deg: float,
-    base_shade: float,
-    heat_retention: float,
-    is_rural: bool = False,
-) -> dict[str, float]:
-    """Fórmula unificada de sombra y frescura compartida con shared/shared_vectors.json."""
-    _ = az_deg
-    if solar_alt_deg <= 0.0:
-        shade = 0.0
-    elif is_rural:
-        shade = 0.05
-    else:
-        if solar_alt_deg < 25.0:
-            low_sun_factor = max(0.25, min(1.0, solar_alt_deg / 25.0))
-            effective_factor = 0.7 + 0.3 * low_sun_factor
-        else:
-            effective_factor = 1.0
-        shade = max(0.0, min(1.0, base_shade * effective_factor))
-
-    clean_heat = max(0.0, min(1.0, heat_retention))
-    freshness = max(0.0, min(1.0, 0.7 * shade + 0.3 * (1.0 - clean_heat)))
-    return {
-        "shade": round(shade, 4),
-        "freshness": round(freshness, 4),
-    }
 
 
 def calcular_geometria_solar_america(dt_local: datetime) -> tuple[float, float]:
@@ -886,7 +832,13 @@ class ReporteAguaIn(BaseModel):
     lat: float
     lon: float
     nivel_agua: NivelAgua = "cubre_el_cordon"
-    coords_arista: Optional[list[list[float]]] = None
+    gps_lat: Optional[float] = Field(default=None, allow_inf_nan=False)
+    gps_lon: Optional[float] = Field(default=None, allow_inf_nan=False)
+
+    @field_validator("nivel_agua", mode="before")
+    @classmethod
+    def normalizar_nivel(cls, v):
+        return NIVEL_AGUA_ALIAS.get(v, v) if isinstance(v, str) else v
 
     @field_validator("arista_id")
     @classmethod
@@ -923,6 +875,11 @@ class ReporteAguaIn(BaseModel):
         return round(v, 6)
 
 
+class UbicacionGpsIn(BaseModel):
+    gps_lat: Optional[float] = Field(default=None, allow_inf_nan=False)
+    gps_lon: Optional[float] = Field(default=None, allow_inf_nan=False)
+
+
 class ReporteClimaIn(BaseModel):
     comercio_id: str = Field(..., min_length=1, max_length=80)
     estado: Literal["si", "no"]
@@ -941,7 +898,6 @@ class ReporteClimaIn(BaseModel):
 class ReporteSombraIn(BaseModel):
     arista_id: str = Field(..., min_length=1, max_length=80)
     valor: float = Field(..., ge=0.05, le=1.0)
-    hora_cliente: Optional[str] = Field(default=None, max_length=20)
 
     @field_validator("arista_id")
     @classmethod
@@ -967,32 +923,6 @@ class FeedbackVecinoIn(BaseModel):
         if len(limpio) < 5:
             raise ValueError("Escribí al menos 5 caracteres.")
         return limpio
-
-
-class StormEventIn(BaseModel):
-    nombre: str = Field(..., min_length=2, max_length=160)
-    lluvia_mm: float = Field(..., ge=0.0)
-    predijo_probable: bool
-    inundo_real: bool
-    reportes_vecinos: int = Field(default=0, ge=0)
-    reportes_confirmados: int = Field(default=0, ge=0)
-
-    @field_validator("nombre")
-    @classmethod
-    def validar_nombre(cls, v: str) -> str:
-        limpio = limpiar_texto(v, 160)
-        if not limpio:
-            raise ValueError("Ingresá un nombre para la tormenta.")
-        return limpio
-
-
-class StormEventUpdateIn(BaseModel):
-    lluvia_mm: Optional[float] = Field(default=None, ge=0.0)
-    predijo_probable: Optional[bool] = None
-    inundo_real: Optional[bool] = None
-    reportes_vecinos: Optional[int] = Field(default=None, ge=0)
-    reportes_confirmados: Optional[int] = Field(default=None, ge=0)
-    finalizada: Optional[bool] = None
 
 
 def obtener_ip_cliente(request: Request) -> str:
@@ -1057,29 +987,39 @@ def _val_count(row) -> int:
     return int(row[0])
 
 
+def exigir_admin(clave: Optional[str]) -> None:
+    if not ADMIN_KEY or not clave or not hmac.compare_digest(clave.strip(), ADMIN_KEY):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acceso denegado.")
+
+
 @app.get("/api/health")
 @limiter.limit("30/minute")
 def health_check(request: Request):
+    """Publico y minimo: solo dice si el servicio y la base responden (no expone datos internos)."""
+    try:
+        with get_db() as db:
+            db.execute("SELECT 1").fetchone()
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Base de datos no disponible.")
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/estado")
+@limiter.limit("15/minute")
+def estado_servicio_admin(request: Request, x_admin_key: Optional[str] = Header(default=None)):
+    exigir_admin(x_admin_key)
     with get_db() as db:
         total_usuarios = _val_count(db.execute("SELECT COUNT(*) FROM usuarios WHERE verificado = 1").fetchone())
         total_logs = _val_count(db.execute("SELECT COUNT(*) FROM logs_reportes").fetchone())
         total_feedback = _val_count(db.execute("SELECT COUNT(*) FROM feedback_vecinos").fetchone())
-
     brevo_ok = bool(BREVO_API_KEY and BREVO_SENDER_EMAIL)
-    smtp_ok = bool(SMTP_USER and SMTP_APP_PASSWORD)
-    proveedor = (
-        "brevo_https"
-        if brevo_ok
-        else ("gmail_smtp" if smtp_ok else ("resend" if RESEND_API_KEY else "ninguno"))
-    )
-
     return {
         "status": "ok",
         "base_datos": "postgresql_persistente" if USE_POSTGRES else "sqlite_local",
         "aristas_cargadas": len(ARISTAS_VALIDAS),
         "comercios_cargados": len(COMERCIOS_VALIDOS),
-        "correo_configurado": bool(brevo_ok or smtp_ok or RESEND_API_KEY),
-        "proveedor_correo": proveedor,
+        "correo_configurado": brevo_ok,
+        "proveedor_correo": "brevo_https" if brevo_ok else "ninguno",
         "vecinos_verificados": total_usuarios,
         "reportes_auditados": total_logs,
         "comentarios_vecinos": total_feedback,
@@ -1090,11 +1030,10 @@ def health_check(request: Request):
 @limiter.limit("15/minute")
 def ver_logs_auditoria(
     request: Request,
-    key: str = Query(..., min_length=8),
+    x_admin_key: Optional[str] = Header(default=None),
     limit: int = Query(100, ge=1, le=500),
 ):
-    if not ADMIN_KEY or not hmac.compare_digest(key.strip(), ADMIN_KEY):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acceso denegado.")
+    exigir_admin(x_admin_key)  # la clave viaja en el header X-Admin-Key, nunca en la URL (queda en logs)
 
     with get_db() as db:
         logs = [
@@ -1148,7 +1087,7 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
 
     with get_db() as db:
         existente_email = db.execute(
-            "SELECT email, verificado FROM usuarios WHERE email = ?",
+            "SELECT email, verificado, otp_reenvios, otp_reenvio_ventana_ms FROM usuarios WHERE email = ?",
             (payload.email,),
         ).fetchone()
         if existente_email and int(existente_email["verificado"]) == 1:
@@ -1167,6 +1106,19 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
                 detail="Ese nombre de usuario ya está en uso. Elegí otro.",
             )
 
+        # Mismo tope por hora que /resend-otp: registrarse de nuevo no reinicia el contador.
+        ventana_inicio, reenvios_actuales = ahora_ms, 0
+        if existente_email:
+            ventana_previa = int(existente_email["otp_reenvio_ventana_ms"] or 0)
+            if (ahora_ms - ventana_previa) < VENTANA_REENVIO_OTP_MS:
+                ventana_inicio = ventana_previa
+                reenvios_actuales = int(existente_email["otp_reenvios"] or 0)
+        if reenvios_actuales >= MAX_OTP_REENVIOS_HORA:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Alcanzaste el máximo de códigos por hora para este correo. Intentá más tarde.",
+            )
+
         pwd_hash, salt_hex = hashear_password(payload.password)
 
         enviar_codigo_verificacion(payload.email, payload.username, codigo)
@@ -1177,7 +1129,7 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
                 email, username, password_hash, salt, verificado,
                 otp_hash, otp_expira_ms, otp_intentos, otp_reenvios, otp_reenvio_ventana_ms, creado_ms
             )
-            VALUES (?, ?, ?, ?, 0, ?, ?, 0, 1, ?, ?)
+            VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?)
             ON CONFLICT(email) DO UPDATE SET
                 username = excluded.username,
                 password_hash = excluded.password_hash,
@@ -1186,10 +1138,10 @@ def registrar_vecino(request: Request, payload: RegisterVecinoIn):
                 otp_hash = excluded.otp_hash,
                 otp_expira_ms = excluded.otp_expira_ms,
                 otp_intentos = 0,
-                otp_reenvios = 1,
+                otp_reenvios = excluded.otp_reenvios,
                 otp_reenvio_ventana_ms = excluded.otp_reenvio_ventana_ms
             """,
-            (payload.email, payload.username, pwd_hash, salt_hex, otp_hash, otp_expira, ahora_ms, ahora_ms),
+            (payload.email, payload.username, pwd_hash, salt_hex, otp_hash, otp_expira, reenvios_actuales + 1, ventana_inicio, ahora_ms),
         )
 
     return {
@@ -1362,6 +1314,9 @@ def login_vecino(request: Request, payload: LoginVecinoIn):
             )
             db.commit()
 
+        if not row:
+            # Gasta el mismo tiempo que con un usuario real: la demora no revela si el usuario existe.
+            verificar_password(payload.password, _HASH_FALSO, _SAL_FALSA)
         if not row or not verificar_password(payload.password, row["password_hash"], row["salt"]):
             if row:
                 db.execute(
@@ -1449,154 +1404,6 @@ def enviar_feedback_vecino(
         )
 
     return {"ok": True}
-
-
-@app.get("/api/storms")
-@limiter.limit("30/minute")
-def listar_tormentas(request: Request):
-    with get_db() as db:
-        rows = db.execute("SELECT * FROM storm_events ORDER BY iniciado_ms DESC LIMIT 100").fetchall()
-    return {
-        "storms": [
-            {
-                "id": r["id"],
-                "nombre": r["nombre"],
-                "lluvia_mm": float(r["lluvia_mm"] or 0.0),
-                "predijo_probable": bool(int(r["predijo_probable"] or 0)),
-                "inundo_real": bool(int(r["inundo_real"] or 0)),
-                "reportes_vecinos": int(r["reportes_vecinos"] or 0),
-                "reportes_confirmados": int(r["reportes_confirmados"] or 0),
-                "iniciado_ms": int(r["iniciado_ms"] or 0),
-                "finalizado_ms": int(r["finalizado_ms"] or 0),
-            }
-            for r in rows
-        ]
-    }
-
-
-@app.post("/api/storms", status_code=status.HTTP_201_CREATED)
-@limiter.limit("10/minute")
-def crear_tormenta(
-    request: Request,
-    payload: StormEventIn,
-    usuario: dict = Depends(exigir_vecino_autenticado),
-):
-    ahora_ms = int(time.time() * 1000)
-    with get_db() as db:
-        cur = db.execute(
-            """
-            INSERT INTO storm_events (
-                nombre, lluvia_mm, predijo_probable, inundo_real,
-                reportes_vecinos, reportes_confirmados, iniciado_ms, finalizado_ms
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-            """,
-            (
-                payload.nombre,
-                payload.lluvia_mm,
-                1 if payload.predijo_probable else 0,
-                1 if payload.inundo_real else 0,
-                payload.reportes_vecinos,
-                payload.reportes_confirmados,
-                ahora_ms,
-            ),
-        )
-        registrar_log_reporte(
-            db,
-            "TORMENTA_REGISTRO",
-            payload.nombre,
-            payload.nombre,
-            f"lluvia={payload.lluvia_mm}mm, predijo_probable={payload.predijo_probable}, inundo={payload.inundo_real}",
-            usuario,
-            ahora_ms,
-        )
-        storm_id = getattr(cur, "lastrowid", None)
-    return {"ok": True, "id": storm_id, "nombre": payload.nombre}
-
-
-@app.patch("/api/storms/{storm_id}")
-@limiter.limit("15/minute")
-def actualizar_tormenta(
-    request: Request,
-    storm_id: int,
-    payload: StormEventUpdateIn,
-    usuario: dict = Depends(exigir_vecino_autenticado),
-):
-    ahora_ms = int(time.time() * 1000)
-    with get_db() as db:
-        row = db.execute("SELECT * FROM storm_events WHERE id = ?", (storm_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tormenta no encontrada.")
-
-        lluvia_mm = payload.lluvia_mm if payload.lluvia_mm is not None else float(row["lluvia_mm"] or 0.0)
-        predijo = (
-            (1 if payload.predijo_probable else 0)
-            if payload.predijo_probable is not None
-            else int(row["predijo_probable"] or 0)
-        )
-        inundo = (
-            (1 if payload.inundo_real else 0)
-            if payload.inundo_real is not None
-            else int(row["inundo_real"] or 0)
-        )
-        rep_vec = (
-            payload.reportes_vecinos
-            if payload.reportes_vecinos is not None
-            else int(row["reportes_vecinos"] or 0)
-        )
-        rep_conf = (
-            payload.reportes_confirmados
-            if payload.reportes_confirmados is not None
-            else int(row["reportes_confirmados"] or 0)
-        )
-        fin_ms = (
-            ahora_ms
-            if payload.finalizada
-            else int(row["finalizado_ms"] or 0)
-        )
-
-        db.execute(
-            """
-            UPDATE storm_events
-            SET lluvia_mm = ?, predijo_probable = ?, inundo_real = ?,
-                reportes_vecinos = ?, reportes_confirmados = ?, finalizado_ms = ?
-            WHERE id = ?
-            """,
-            (lluvia_mm, predijo, inundo, rep_vec, rep_conf, fin_ms, storm_id),
-        )
-        registrar_log_reporte(
-            db,
-            "TORMENTA_ACTUALIZADA",
-            str(storm_id),
-            row["nombre"],
-            f"lluvia={lluvia_mm}mm, predijo={bool(predijo)}, inundo={bool(inundo)}",
-            usuario,
-            ahora_ms,
-        )
-
-    return {"ok": True, "id": storm_id}
-
-
-@app.get("/api/storms/summary")
-@limiter.limit("30/minute")
-def resumen_tormentas(request: Request):
-    with get_db() as db:
-        rows = db.execute("SELECT * FROM storm_events ORDER BY iniciado_ms DESC").fetchall()
-
-    predichas_probables = [r for r in rows if int(r["predijo_probable"] or 0) == 1]
-    aciertos_inundacion = [r for r in predichas_probables if int(r["inundo_real"] or 0) == 1]
-    tasa_veracidad = (
-        round(len(aciertos_inundacion) / len(predichas_probables), 4)
-        if predichas_probables
-        else None
-    )
-
-    return {
-        "total_tormentas": len(rows),
-        "predichas_probables": len(predichas_probables),
-        "inundadas_cuando_predijo_probable": len(aciertos_inundacion),
-        "tasa_veracidad_observada": tasa_veracidad,
-    }
 
 
 @app.get("/api/alerta-smn")
@@ -1717,6 +1524,9 @@ def reportar_agua(
     payload: ReporteAguaIn,
     usuario: dict = Depends(exigir_vecino_autenticado),
 ):
+    # El servidor exige GPS a <= 200 m de la cuadra y calcula el punto publicado: no confia en lat/lon del cliente.
+    _, (lat_pub, lon_pub) = exigir_cercania_a_cuadra(payload.arista_id, payload.gps_lat, payload.gps_lon)
+
     ahora_ms = int(time.time() * 1000)
     nueva_expira = ahora_ms + DURACION_ANEGAMIENTO_MS
     nuevo_max_expira = ahora_ms + MAX_VIDA_ANEGAMIENTO_MS
@@ -1726,11 +1536,17 @@ def reportar_agua(
 
     with get_db() as db:
         existente = db.execute(
-            "SELECT expira_ms, max_expira_ms FROM anegamientos_activos WHERE arista_id = ?",
+            "SELECT expira_ms, max_expira_ms, nivel_agua FROM anegamientos_activos WHERE arista_id = ?",
             (payload.arista_id,),
         ).fetchone()
 
         episodio_ya_activo = bool(existente and int(existente["expira_ms"] or 0) > ahora_ms)
+
+        # Nunca se baja la gravedad ya publicada: un reporte mas leve no pisa a uno mas grave.
+        nivel_final = payload.nivel_agua
+        if episodio_ya_activo and existente["nivel_agua"] in SEVERIDAD_NIVEL_AGUA:
+            if SEVERIDAD_NIVEL_AGUA[existente["nivel_agua"]] > SEVERIDAD_NIVEL_AGUA[payload.nivel_agua]:
+                nivel_final = existente["nivel_agua"]
 
         if episodio_ya_activo:
             tope_actual = int(existente["max_expira_ms"] or 0)
@@ -1761,11 +1577,11 @@ def reportar_agua(
             (
                 payload.arista_id,
                 payload.direccion,
-                payload.lat,
-                payload.lon,
+                lat_pub,
+                lon_pub,
                 json.dumps(coords_seguras),
                 usuario["username"],
-                payload.nivel_agua,
+                nivel_final,
                 expira_final,
                 max_expira_final,
             ),
@@ -1779,8 +1595,8 @@ def reportar_agua(
             (
                 payload.arista_id,
                 usuario["email"],
-                payload.lat,
-                payload.lon,
+                lat_pub,
+                lon_pub,
                 payload.direccion,
                 payload.nivel_agua,
                 ahora_ms,
@@ -1791,8 +1607,8 @@ def reportar_agua(
             db,
             arista_id=payload.arista_id,
             direccion=payload.direccion,
-            lat=payload.lat,
-            lon=payload.lon,
+            lat=lat_pub,
+            lon=lon_pub,
             ahora_ms=ahora_ms,
         )
 
@@ -1826,8 +1642,8 @@ def reportar_agua(
     return {
         "ok": True,
         "expira": expira_final,
-        "nivelAgua": payload.nivel_agua,
-        "nivelAguaLabel": ETIQUETAS_NIVEL_AGUA[payload.nivel_agua],
+        "nivelAgua": nivel_final,
+        "nivelAguaLabel": ETIQUETAS_NIVEL_AGUA[nivel_final],
         "estadoConfirmacion": estado_conf,
         "confirmaciones": n_vecinos,
     }
@@ -1838,10 +1654,16 @@ def reportar_agua(
 def confirmar_anegamiento(
     request: Request,
     arista_id: str,
+    ubicacion: Optional[UbicacionGpsIn] = None,
     usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     if not ID_REGEX.match(arista_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
+    exigir_cercania_a_cuadra(
+        arista_id,
+        ubicacion.gps_lat if ubicacion else None,
+        ubicacion.gps_lon if ubicacion else None,
+    )
 
     ahora_ms = int(time.time() * 1000)
     with get_db() as db:
@@ -1920,10 +1742,16 @@ def confirmar_anegamiento(
 def marcar_bajo_agua(
     request: Request,
     arista_id: str,
+    ubicacion: Optional[UbicacionGpsIn] = None,
     usuario: dict = Depends(exigir_vecino_autenticado),
 ):
     if not ID_REGEX.match(arista_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="ID inválido")
+    exigir_cercania_a_cuadra(
+        arista_id,
+        ubicacion.gps_lat if ubicacion else None,
+        ubicacion.gps_lon if ubicacion else None,
+    )
 
     ahora_ms = int(time.time() * 1000)
     with get_db() as db:
@@ -1931,7 +1759,9 @@ def marcar_bajo_agua(
             "SELECT direccion FROM anegamientos_activos WHERE arista_id = ?",
             (arista_id,),
         ).fetchone()
-        nombre_calle = row_act["direccion"] if row_act else ARISTAS_VALIDAS.get(arista_id, {}).get("n", arista_id)
+        if not row_act:
+            return {"ok": True}  # no hay reporte activo: nada que dar de baja
+        nombre_calle = row_act["direccion"]
         db.execute("DELETE FROM anegamientos_activos WHERE arista_id = ?", (arista_id,))
         registrar_log_reporte(
             db,

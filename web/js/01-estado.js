@@ -64,11 +64,14 @@ const DURACION_ANEGAMIENTO_MS = 30 * 60 * 1000;
 const INTERVALO_SOMBRA_MS = 5 * 60 * 1000; // 4. Recalculo de sombra cada 5 minutos
 const BOUNDS_AMERICA = { minLat: -35.53, maxLat: -35.45, minLon: -63.03, maxLon: -62.92 };
 
+// Debe coincidir con RADIO_MAX_REPORTE_METROS en api/main.py (el servidor es quien lo hace cumplir).
+const RADIO_REPORTE_METROS = 200;
+
 const NIVELES_AGUA = {
-  cubre_cordon: "Cubre el cordon",
-  pasa_tobillo: "Pasa el tobillo",
-  no_cruza_pie: "No se cruza a pie",
-  no_pasa_auto: "No pasa un auto"
+  cubre_el_cordon: "Cubre el cordon",
+  pasa_el_tobillo: "Pasa el tobillo",
+  no_se_cruza_a_pie: "No se cruza a pie",
+  no_pasa_un_auto: "No pasa un auto"
 };
 
 const API_BASE =

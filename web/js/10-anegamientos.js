@@ -1,4 +1,4 @@
-function registrarReporteAnegamiento(direccionTexto, coords, nivelAgua = "cubre_cordon", fotoDataUrl = null) {
+function registrarReporteAnegamiento(direccionTexto, coords, nivelAgua = "cubre_el_cordon", fotoDataUrl = null) {
   if (!dentroDeAmerica(coords[0], coords[1])) {
     mostrarToast("El punto seleccionado esta fuera de America.");
     return;
@@ -10,9 +10,10 @@ function registrarReporteAnegamiento(direccionTexto, coords, nivelAgua = "cubre_
       return;
     }
 
-    const gpsActual = await capturarGPSOpcional();
-    if (gpsActual && distanciaHaversine([gpsActual.lat, gpsActual.lon], puntoProyectado) > 450) {
-      mostrarToast("Tu ubicacion GPS esta lejos de la cuadra reportada (>450 m).");
+    const gpsActual = await exigirGPSParaReporte();
+    if (!gpsActual) return;
+    if (distanciaHaversine([gpsActual.lat, gpsActual.lon], puntoProyectado) > RADIO_REPORTE_METROS) {
+      mostrarToast(`Estas lejos de esa cuadra (mas de ${RADIO_REPORTE_METROS} m). Acercate para reportar.`);
       return;
     }
 
@@ -26,7 +27,6 @@ function registrarReporteAnegamiento(direccionTexto, coords, nivelAgua = "cubre_
           direccion: dirFinal,
           lat: puntoProyectado[0],
           lon: puntoProyectado[1],
-          coords_arista: arista.c,
           nivel_agua: nivelAgua,
           hora_reporte: ahora,
           gps_lat: gpsActual ? gpsActual.lat : null,
@@ -97,8 +97,13 @@ function verificarExpiracionAnegamientos() {
 
 window.confirmarSigueInundada = function (aristaId) {
   exigirVecinoVerificado(async () => {
+    const gps = await exigirGPSParaReporte();
+    if (!gps) return;
     try {
-      const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/confirmar`, { method: "POST" });
+      const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/confirmar`, {
+        method: "POST",
+        body: JSON.stringify({ gps_lat: gps.lat, gps_lon: gps.lon })
+      });
       if (!res.ok) {
         mostrarToast(await extraerDetalleError(res, "No se pudo confirmar."));
         return;
@@ -116,8 +121,13 @@ window.confirmarSigueInundada = function (aristaId) {
 
 window.marcarYaBajoAgua = function (aristaId) {
   exigirVecinoVerificado(async () => {
+    const gps = await exigirGPSParaReporte();
+    if (!gps) return;
     try {
-      const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/bajo`, { method: "POST" });
+      const res = await fetchAutenticado(`${API_BASE}/api/anegamientos/${encodeURIComponent(aristaId)}/bajo`, {
+        method: "POST",
+        body: JSON.stringify({ gps_lat: gps.lat, gps_lon: gps.lon })
+      });
       if (!res.ok) {
         mostrarToast(await extraerDetalleError(res, "No se pudo actualizar."));
         return;

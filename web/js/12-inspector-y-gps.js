@@ -90,11 +90,10 @@ window.cerrarInspector = function () {
 
 window.reportarCuadra = function (idArista, valorPercibido) {
   exigirVecinoVerificado(async () => {
-    const horaCliente = new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" });
     try {
       const res = await fetchAutenticado(`${API_BASE}/api/reportes/sombra`, {
         method: "POST",
-        body: JSON.stringify({ arista_id: idArista, valor: valorPercibido, hora_cliente: horaCliente })
+        body: JSON.stringify({ arista_id: idArista, valor: valorPercibido })
       });
       if (!res.ok) {
         mostrarToast(await extraerDetalleError(res, "No se pudo guardar el reporte."));

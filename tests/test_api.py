@@ -1,0 +1,210 @@
+"""Tests de la API (FastAPI + SQLite temporal). Se ejecutan desde la raiz del repo:
+
+    pip install -r api/requirements.txt pytest httpx
+    python -m pytest tests -q
+"""
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent.parent
+os.environ["SENDAVERDE_DB_PATH"] = str(Path(tempfile.mkdtemp()) / "test.db")
+os.environ["SENDAVERDE_SECRET_KEY"] = "clave-de-prueba-solo-para-tests-0123456789"
+os.environ.pop("DATABASE_URL", None)
+sys.path.insert(0, str(RAIZ / "api"))
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import main as m  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def client():
+    m.limiter.enabled = False
+    with TestClient(m.app) as c:
+        yield c
+
+
+def crear_vecino(email, username):
+    h, s = m.hashear_password("secreta123")
+    with m.get_db() as db:
+        db.execute(
+            "INSERT INTO usuarios (email, username, password_hash, salt, verificado, creado_ms) VALUES (?,?,?,?,1,?)",
+            (email, username, h, s, int(time.time() * 1000)),
+        )
+    return {"Authorization": "Bearer " + m.crear_token_vecino(email, username)}
+
+
+@pytest.fixture(scope="module")
+def ana(client):
+    return crear_vecino("ana@test.com", "ana")
+
+
+@pytest.fixture(scope="module")
+def beto(client):
+    return crear_vecino("beto@test.com", "beto")
+
+
+def calles(n):
+    """n cuadras distintas con al menos 2 vertices y tramo > 20 m."""
+    res = []
+    for aid, info in m.ARISTAS_VALIDAS.items():
+        c = info["c"]
+        if len(c) >= 2 and m.distancia_metros(c[0][0], c[0][1], c[1][0], c[1][1]) > 20:
+            res.append((aid, c))
+        if len(res) == n:
+            break
+    return res
+
+
+def punto_a(coords, metros):
+    """Punto a `metros` de la cuadra, saliendo del primer vertice hacia afuera (distancia exacta)."""
+    (la0, lo0), (la1, lo1) = coords[0], coords[1]
+    ky, kx = 110_540.0, 111_320.0 * math.cos(math.radians(la0))
+    dx, dy = (lo0 - lo1) * kx, (la0 - la1) * ky
+    n = math.hypot(dx, dy)
+    p = (la0 + dy / n * metros / ky, lo0 + dx / n * metros / kx)
+    real = m.punto_mas_cercano_en_polilinea(p[0], p[1], coords)[0]
+    assert abs(real - metros) < max(3.0, metros * 0.05), f"el punto de prueba quedo a {real} m, no a {metros} m"
+    return p
+
+
+def cuerpo(aid, coords, gps=None, nivel="cubre_el_cordon"):
+    b = {"arista_id": aid, "direccion": "Calle de prueba 100", "lat": coords[0][0], "lon": coords[0][1], "nivel_agua": nivel}
+    if gps:
+        b["gps_lat"], b["gps_lon"] = gps
+    return b
+
+
+# ---------------- contrato frontend <-> servidor ----------------
+def test_niveles_de_agua_del_frontend_son_los_del_servidor(client, ana):
+    html = (RAIZ / "web" / "index.html").read_text(encoding="utf-8")
+    bloque = re.search(r"<select[^>]*>(?:(?!</select>).)*?cubre_el_cordon.*?</select>", html, re.S)
+    assert bloque, "no se encontro el desplegable de niveles de agua en index.html"
+    del_html = set(re.findall(r'<option value="([a-z_]+)"', bloque.group(0)))
+    js = (RAIZ / "web" / "js" / "01-estado.js").read_text(encoding="utf-8")
+    del_js = set(re.findall(r"^\s+([a-z_]+):", re.search(r"const NIVELES_AGUA = \{(.*?)\};", js, re.S).group(1), re.M))
+    assert del_html == del_js == set(m.ETIQUETAS_NIVEL_AGUA)
+    calle = calles(40)
+    for i, nivel in enumerate(sorted(del_html)):
+        aid, c = calle[i]
+        r = client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 10), nivel), headers=ana)
+        assert r.status_code == 200, (nivel, r.text)
+
+
+def test_nombres_viejos_de_niveles_siguen_aceptados(client, ana):
+    aid, c = calles(40)[10]
+    r = client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 10), "no_pasa_auto"), headers=ana)
+    assert r.status_code == 200 and r.json()["nivelAgua"] == "no_pasa_un_auto"
+
+
+# ---------------- radio de 200 m ----------------
+def test_reporte_sin_gps_se_rechaza(client, ana):
+    aid, c = calles(40)[11]
+    r = client.post("/api/reportes/agua", json=cuerpo(aid, c), headers=ana)
+    assert r.status_code == 422 and "ubicación" in r.json()["detail"]
+
+
+def test_reporte_a_mas_de_200_m_se_rechaza_y_a_menos_se_acepta(client, ana):
+    aid, c = calles(40)[12]
+    lejos = client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 250)), headers=ana)
+    assert lejos.status_code == 403 and "200 m" in lejos.json()["detail"]
+    cerca = client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 150)), headers=ana)
+    assert cerca.status_code == 200
+
+
+def test_reporte_desde_2_km_no_se_acepta(client, ana):
+    (aid, c), (_, c_otra) = calles(40)[13], calles(2000)[-1]
+    r = client.post("/api/reportes/agua", json=cuerpo(aid, c, tuple(c_otra[0])), headers=ana)
+    assert r.status_code == 403
+
+
+def test_el_servidor_publica_el_punto_de_la_cuadra_y_no_el_del_cliente(client, ana):
+    aid, c = calles(40)[14]
+    b = cuerpo(aid, c, punto_a(c, 50))
+    b["lat"], b["lon"] = m.BOUNDS_AMERICA["min_lat"] + 0.001, m.BOUNDS_AMERICA["min_lon"] + 0.001  # mentira del cliente
+    assert client.post("/api/reportes/agua", json=b, headers=ana).status_code == 200
+    activo = [a for a in client.get("/api/estado").json()["reportesAnegamientosActivos"] if a["aristaId"] == aid][0]
+    assert m.distancia_metros(activo["lat"], activo["lon"], c[0][0], c[0][1]) < 1.0
+
+
+def test_dos_vecinos_cercanos_confirman(client, ana, beto):
+    aid, c = calles(40)[15]
+    assert client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 30)), headers=ana).json()["confirmaciones"] == 1
+    r = client.post(f"/api/anegamientos/{aid}/confirmar", json={"gps_lat": punto_a(c, 40)[0], "gps_lon": punto_a(c, 40)[1]}, headers=beto)
+    assert r.status_code == 200 and r.json()["estadoConfirmacion"] == "confirmado"
+
+
+def test_confirmar_y_bajar_exigen_gps_cercano(client, ana, beto):
+    aid, c = calles(40)[16]
+    client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 30)), headers=ana)
+    sin_gps = client.post(f"/api/anegamientos/{aid}/bajo", headers=beto)
+    assert sin_gps.status_code == 422
+    lejos = punto_a(c, 400)
+    assert client.post(f"/api/anegamientos/{aid}/bajo", json={"gps_lat": lejos[0], "gps_lon": lejos[1]}, headers=beto).status_code == 403
+    assert client.post(f"/api/anegamientos/{aid}/confirmar", json={"gps_lat": lejos[0], "gps_lon": lejos[1]}, headers=beto).status_code == 403
+    assert any(a["aristaId"] == aid for a in client.get("/api/estado").json()["reportesAnegamientosActivos"])
+    cerca = punto_a(c, 20)
+    assert client.post(f"/api/anegamientos/{aid}/bajo", json={"gps_lat": cerca[0], "gps_lon": cerca[1]}, headers=beto).status_code == 200
+    assert not any(a["aristaId"] == aid for a in client.get("/api/estado").json()["reportesAnegamientosActivos"])
+    # idempotente: dar de baja algo que ya no esta no falla
+    assert client.post(f"/api/anegamientos/{aid}/bajo", json={"gps_lat": cerca[0], "gps_lon": cerca[1]}, headers=beto).status_code == 200
+
+
+def test_un_reporte_mas_leve_no_baja_la_gravedad(client, ana, beto):
+    aid, c = calles(40)[17]
+    client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 20), "no_se_cruza_a_pie"), headers=ana)
+    r = client.post("/api/reportes/agua", json=cuerpo(aid, c, punto_a(c, 25), "cubre_el_cordon"), headers=beto)
+    assert r.json()["nivelAgua"] == "no_se_cruza_a_pie"
+    activo = [a for a in client.get("/api/estado").json()["reportesAnegamientosActivos"] if a["aristaId"] == aid][0]
+    assert activo["nivelAgua"] == "no_se_cruza_a_pie"
+    # y uno mas grave si sube la gravedad
+    aid2, c2 = calles(40)[18]
+    client.post("/api/reportes/agua", json=cuerpo(aid2, c2, punto_a(c2, 20), "cubre_el_cordon"), headers=ana)
+    r2 = client.post("/api/reportes/agua", json=cuerpo(aid2, c2, punto_a(c2, 20), "no_pasa_un_auto"), headers=beto)
+    assert r2.json()["nivelAgua"] == "no_pasa_un_auto"
+
+
+# ---------------- cuentas ----------------
+def test_registrarse_de_nuevo_no_reinicia_el_limite_de_codigos(client, monkeypatch):
+    enviados = []
+    monkeypatch.setattr(m, "enviar_codigo_verificacion", lambda email, usr, codigo: enviados.append(email))
+    cuerpo_reg = {"username": "victima1", "email": "victima@test.com", "password": "abcdef"}
+    codigos = [client.post("/api/auth/register", json=cuerpo_reg).status_code for _ in range(m.MAX_OTP_REENVIOS_HORA + 2)]
+    assert codigos[: m.MAX_OTP_REENVIOS_HORA] == [200] * m.MAX_OTP_REENVIOS_HORA
+    assert set(codigos[m.MAX_OTP_REENVIOS_HORA :]) == {429}
+    assert len(enviados) == m.MAX_OTP_REENVIOS_HORA
+
+
+def test_login_de_usuario_inexistente_cuesta_lo_mismo_que_uno_real(client, monkeypatch):
+    llamadas = []
+    original = m.verificar_password
+    monkeypatch.setattr(m, "verificar_password", lambda *a: llamadas.append(1) or original(*a))
+    r = client.post("/api/auth/login", json={"identificador": "no_existe_zzz", "password": "mala123"})
+    assert r.status_code == 401 and len(llamadas) == 1
+
+
+# ---------------- administracion y superficie publica ----------------
+def test_health_es_publico_y_minimo(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+
+
+def test_admin_solo_con_header(client, monkeypatch):
+    monkeypatch.setattr(m, "ADMIN_KEY", "clave-admin-de-prueba")
+    assert client.get("/api/admin/estado").status_code == 403
+    assert client.get("/api/admin/estado", headers={"X-Admin-Key": "otra-clave"}).status_code == 403
+    ok = client.get("/api/admin/estado", headers={"X-Admin-Key": "clave-admin-de-prueba"})
+    assert ok.status_code == 200 and "vecinos_verificados" in ok.json()
+    assert client.get("/api/admin/logs?key=clave-admin-de-prueba").status_code == 403  # por URL ya no
+    assert client.get("/api/admin/logs", headers={"X-Admin-Key": "clave-admin-de-prueba"}).status_code == 200
+
+
+def test_endpoints_de_tormentas_ya_no_existen(client):
+    assert client.get("/api/storms").status_code == 404
+    assert client.get("/api/storms/summary").status_code == 404

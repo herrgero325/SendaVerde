@@ -1,9 +1,9 @@
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=46"),
-      fetch("refugios.json?v=46"),
-      fetch("comercios.json?v=46").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=47"),
+      fetch("refugios.json?v=47"),
+      fetch("comercios.json?v=47").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();
@@ -102,4 +102,14 @@ function capturarGPSOpcional() {
       { enableHighAccuracy: true, timeout: 3500, maximumAge: 15000 }
     );
   });
+}
+
+// Para reportar/confirmar/dar de baja agua el GPS es obligatorio: el servidor verifica que el vecino
+// este a menos de RADIO_REPORTE_METROS de la cuadra.
+async function exigirGPSParaReporte() {
+  const gps = await capturarGPSOpcional();
+  if (!gps) {
+    mostrarToast("Para reportar necesitamos tu ubicacion. Activa el GPS y el permiso de ubicacion del navegador, y proba de nuevo.");
+  }
+  return gps;
 }

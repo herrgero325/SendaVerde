@@ -1,21 +1,23 @@
-# Decisiones pendientes y especificación para backend
+# Decisiones y pendientes
 
-Este documento reúne lo que **no se pudo resolver solo desde el frontend**: necesita una decisión de producto o trabajo en la API.
+## 1. Decisiones ya tomadas
 
-## 1. Hay dos fórmulas de sombra distintas (decisión de producto, prioridad alta)
+- **Radio de 200 m.** Para reportar agua, confirmarla o darla de baja hace falta GPS y estar a 200 m o menos de la cuadra. Lo hace cumplir el servidor (antes solo la app, con 450 m, y era salteable). El servidor calcula el punto publicado y ya no confía en las coordenadas que manda el cliente.
+- **Modelo de sombra.** Manda el de la app (densidad de copa + proyección geométrica), que es también el que usa la API para los reportes de sombra de los vecinos. Se eliminó la fórmula "compartida" que nadie usaba, junto con sus vectores y tests.
+- **Un solo vocabulario de niveles de agua**, el del servidor. Antes la app y la API usaban nombres distintos y todo reporte de agua fallaba con error 422. Un test de contrato lo vigila.
+- **Un reporte nuevo nunca baja la gravedad** ya publicada en una cuadra (orden: cubre el cordón < pasa el tobillo < no pasa un auto < no se cruza a pie).
+- **Código eliminado:** `backend/`, `shared/`, `frontend/sendaverde_ui.js`, los endpoints `/api/storms*` (nadie los usaba y cualquier vecino podía escribir en ellos), los envíos por Gmail SMTP y Resend (con Brevo configurado nunca se ejecutaban) y campos que el servidor recibía y descartaba.
+- **Administración por header** (`X-Admin-Key`). `/api/health` es público y mínimo; el detalle quedó en `/api/admin/estado`.
 
-| Dónde | Modelo |
-|---|---|
-| `web/js/08-clima-y-sol.js` (`calcularSombraArborea`, `calcularFrescuraTermica`) — **lo que ve el usuario hoy** | densidad de copa + proyección geométrica de la sombra + carga térmica del cemento |
-| `backend/sendaverde_core.py` y `frontend/sendaverde_ui.js` (no se carga en `index.html`) | factor por altura solar + retención de calor |
+## Pendientes de producto en el backend
 
-Además, los **vectores de prueba compartidos** (`shared/shared_vectors.json`) no coinciden con ninguna de las dos implementaciones del segundo modelo: backend y UI dan exactamente lo mismo entre sí (ahora lo verifica `tests/parity_shade.mjs` sobre 1.440 combinaciones), pero difieren de los valores "esperados" del archivo (ej.: `mediodia_arbol_alto` espera frescura 0.785 y ambos dan 0.759). Antes de este cambio esos tests ni siquiera corrían (apuntaban a un archivo con otro nombre). Hoy el test de vectores figura como **falla conocida** en el CI.
-
-**Qué hace falta decidir:** cuál es el modelo correcto.
-- **A)** El de la app es el bueno → portarlo al backend, regenerar los vectores desde él y que `sendaverde_ui.js` desaparezca o se use de verdad.
-- **B)** El compartido es el bueno → migrar `app.js` a él (cambiaría los resultados visibles del ruteo; habría que revalidar con gente que conozca las calles).
-
-Mientras no se decida, nada de esto afecta al usuario: la app usa solo su modelo propio.
+- **Dar de baja un reporte:** hoy alcanza con un solo vecino a menos de 200 m. ¿Se exige que lo confirmen dos, como para publicar?
+- **Mejoras parciales del agua:** si el nivel baja de "no pasa un auto" a "cubre el cordón", hoy el mapa mantiene el más grave hasta que vence el reporte (30 min sin confirmaciones). ¿Se admite bajar el nivel con la confirmación de dos vecinos?
+- **Confirmación por nombre de calle:** dos reportes en cuadras distintas con el mismo nombre de calle se "confirman" entre sí. Conviene acotarlo a cuadras cercanas.
+- **Reportes de sombra y de comercios:** no tienen radio. ¿Se les aplica el mismo criterio de 200 m?
+- **Contraseña mínima de 6 caracteres:** conviene subirla a 8 (hay que cambiar la app y la API a la vez).
+- **Datos:** los logs y eventos guardan el correo del vecino y no se borran nunca. Falta una política de retención. La tabla `storm_events` quedó sin uso en Neon: se puede borrar con `DROP TABLE storm_events;`.
+- **Sesiones:** el token dura 30 días y no se puede revocar. Opciones: acortarlo o agregar un contador de versión por usuario.
 
 ## 2. Métricas de uso (requiere backend + decisión de privacidad)
 
@@ -31,7 +33,7 @@ Hoy no sabemos cuánta gente usa la app. Propuesta mínima y sin datos personale
 
 El frontend ya es instalable como PWA, que es el requisito para recibir push (en iPhone solo funcionan con la app instalada, iOS 16.4+).
 
-Backend: claves VAPID, tabla de suscripciones, `POST /api/push/suscribir` y un proceso que envíe el aviso cuando un anegamiento pasa a **confirmado** (la lógica de confirmación por vecinos ya existe en `backend/sendaverde_core.py`). Frontend: pedir permiso en contexto (nunca al abrir la app) y un manejador `push` en `sw.js`.
+Backend: claves VAPID, tabla de suscripciones, `POST /api/push/suscribir` y un proceso que envíe el aviso cuando un anegamiento pasa a **confirmado** (la lógica de confirmación por vecinos ya existe en `api/main.py` (`calcular_confirmacion_anegamiento`)). Frontend: pedir permiso en contexto (nunca al abrir la app) y un manejador `push` en `sw.js`.
 
 **Decisiones:** qué dispara un aviso, a quién (todo el pueblo o por cercanía), límite de frecuencia, texto del mensaje y quién es responsable si un aviso es erróneo.
 
