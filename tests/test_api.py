@@ -259,8 +259,9 @@ def test_smn_se_consulta_una_vez_aunque_entren_muchos_usuarios(monkeypatch):
     for _ in range(100):
         assert m.obtener_alertas_smn_cacheadas() == [{"title": "Rivadavia, Buenos Aires"}]
     assert len(llamadas) == 1
-    valor[0] += m.SMN_TTL_OK_S + 1                      # pasa el tiempo de validez: se vuelve a consultar
+    valor[0] += m.SMN_TTL_OK_S + 1                      # pasa el tiempo de validez: se vuelve a consultar (en segundo plano)
     m.obtener_alertas_smn_cacheadas()
+    m._SMN_HILO.join(2)
     assert len(llamadas) == 2
 
 
@@ -275,8 +276,10 @@ def test_smn_caido_no_deja_alertas_viejas_para_siempre(monkeypatch):
     monkeypatch.setattr(m, "_consultar_alertas_smn", caido)
     valor[0] += m.SMN_TTL_OK_S + 1
     assert m.obtener_alertas_smn_cacheadas()                     # SMN caido: se conserva el ultimo dato bueno...
+    m._SMN_HILO.join(2)
     valor[0] += m.SMN_MAX_ANTIGUEDAD_S + 1
     assert m.obtener_alertas_smn_cacheadas() == []               # ...pero vence a los 30 min: nunca una alerta vieja
+    m._SMN_HILO.join(2)
 
 
 def test_el_endpoint_del_smn_devuelve_lista(client, monkeypatch):
@@ -589,3 +592,48 @@ def test_si_un_feed_secundario_falla_se_informa_cual_y_no_se_afirma_sin_alertas(
 def test_la_app_cita_la_fuente_de_las_alertas_cc_by():
     html = (RAIZ / "web" / "index.html").read_text(encoding="utf-8")
     assert "Servicio Meteorologico Nacional (SMN), licencia CC BY 4.0" in html
+
+
+def test_con_el_smn_lento_los_usuarios_no_quedan_esperando(monkeypatch):
+    valor = [20000.0]
+    _reloj(monkeypatch, valor)
+    m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, completo=False, data=[], error="", problemas=[])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([{"x": 1}], True))
+    assert m.obtener_alertas_smn_cacheadas() == [{"x": 1}]
+    m._SMN_HILO.join(2)
+    soltar = threading.Event()
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: (soltar.wait(5), ([{"x": 2}], True))[1])  # SMN "lento"
+    valor[0] += m.SMN_TTL_OK_S + 1
+    inicio = time.perf_counter()
+    datos = [m.obtener_alertas_smn_cacheadas() for _ in range(30)]  # 30 usuarios mientras el SMN no responde
+    assert time.perf_counter() - inicio < 0.5, "los usuarios no pueden quedar esperando al SMN"
+    assert all(d == [{"x": 1}] for d in datos)                       # reciben el ultimo dato bueno al instante
+    soltar.set()
+    m._SMN_HILO.join(3)
+    assert m.obtener_alertas_smn_cacheadas() == [{"x": 2}]
+
+
+def test_un_archivo_cap_lento_se_reintenta_y_si_falla_se_informa_su_nombre(monkeypatch):
+    ahora = datetime.now(m.TZ_AR)
+    nombre = f"CAP_{ahora.strftime('%Y%m%d%H%M%S')}_Zonda_Cordillera_alertas_alertas_1.xml"
+    falso = _FeedFalso({})
+    falso.archivos["/rss.xml"] = _rss(falso.base, ["/xml_generados/" + nombre])  # el archivo CAP da 404
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/rss.xml"])
+        m._CAP_CACHE.clear()
+        alertas, completo = m._consultar_alertas_smn()
+        assert alertas == [] and completo is False
+        assert m._SMN_PROBLEMAS == [f"{nombre}: HTTPError HTTP 404"], m._SMN_PROBLEMAS
+        assert falso.pedidos["/xml_generados/" + nombre] == 2, "debe reintentar una vez"
+    finally:
+        falso.cerrar()
+
+
+def test_el_precalentamiento_lee_el_smn_al_arrancar_sin_bloquear(monkeypatch):
+    m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, completo=False, data=[], error="", problemas=[])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([{"x": 9}], True))
+    inicio = time.perf_counter()
+    m.precalentar_alertas_smn()
+    assert time.perf_counter() - inicio < 0.5
+    m._SMN_HILO.join(2)
+    assert m.obtener_alertas_smn_cacheadas() == [{"x": 9}]

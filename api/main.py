@@ -1001,6 +1001,8 @@ async def agregar_cabeceras_seguridad(request: Request, call_next):
 def on_startup() -> None:
     cargar_catalogos_urbanos()
     init_db()
+    if os.getenv("RENDER"):  # en Render (variable que define la plataforma): empieza a leer las alertas del SMN ya, sin esperar al primer vecino
+        precalentar_alertas_smn()
 
 
 def _val_count(row) -> int:
@@ -1443,7 +1445,7 @@ SMN_URLS_RSS = [
 ]
 SMN_URL_CAP = "https://ssl.smn.gob.ar/CAP/AR.php"  # indice historico registrado ante la OMM (solo para diagnostico)
 SMN_TTL_OK_S = 120            # con respuesta valida: se consulta al SMN como maximo cada 2 min, sin importar cuantos usuarios haya
-SMN_TTL_ERROR_S = 30          # si fallo: se reintenta a los 30 s
+SMN_TTL_ERROR_S = 60          # si fallo: se reintenta al minuto
 SMN_MAX_ANTIGUEDAD_S = 30 * 60  # si el SMN deja de responder, no se muestran alertas de mas de 30 min de antiguedad
 SMN_MAX_CAP_POR_CONSULTA = 40
 SMN_MAX_ANTIGUEDAD_ARCHIVO_DIAS = 5   # los archivos CAP llevan la fecha en el nombre: los viejos no se descargan
@@ -1625,10 +1627,10 @@ def _urls_cap_recientes(texto_rss: str, url_rss: str, ahora: datetime) -> list:
     return urls[:SMN_MAX_CAP_POR_CONSULTA]
 
 
-def _descargar_smn(url: str, limite: int = 400_000) -> bytes:
+def _descargar_smn(url: str, limite: int = 400_000, timeout: float = 6.0) -> bytes:
     ssl_ctx = ssl.create_default_context() if VERIFY_SMN_SSL else ssl._create_unverified_context()
     req = urllib.request.Request(url, headers={"User-Agent": "SendaVerdeAmerica/1.9.4"})
-    with urllib.request.urlopen(req, timeout=5, context=ssl_ctx) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
         return resp.read(limite)
 
 
@@ -1659,19 +1661,28 @@ def _consultar_alertas_smn() -> tuple:
     nuevas = [u for u in urls_cap if u not in _CAP_CACHE]
     if nuevas:
         def leer(u):
-            return u, _parsear_alertas_cap(_xml_seguro(_descargar_smn(u)), u)
+            ultimo = None
+            for _ in range(2):  # el servidor del SMN a veces tarda: un reintento antes de darse por vencido
+                try:
+                    return u, _parsear_alertas_cap(_xml_seguro(_descargar_smn(u, timeout=12)), u)
+                except Exception as exc:
+                    ultimo = exc
+            raise ultimo
+
         with ThreadPoolExecutor(max_workers=6) as pool:
-            futuros = [pool.submit(leer, u) for u in nuevas]
+            futuros = {pool.submit(leer, u): u for u in nuevas}
             try:
-                for fut in as_completed(futuros, timeout=15):
+                for fut in as_completed(futuros, timeout=30):
                     try:
                         u, alertas = fut.result()
                         _CAP_CACHE[u] = alertas
                     except Exception as exc:
                         completo = False  # un archivo no se pudo leer: la lectura no es completa
-                        _SMN_PROBLEMAS.append(f"archivo CAP: {_describir_error(exc)}")
+                        # el nombre del archivo trae el fenomeno y la zona (p. ej. ..._Zonda_Cordillera_...): sirve para saber de que alerta se trata
+                        _SMN_PROBLEMAS.append(f"{futuros[fut].rsplit('/', 1)[-1]}: {_describir_error(exc)}")
             except Exception:
                 completo = False
+                _SMN_PROBLEMAS.append("tiempo agotado leyendo los archivos de alerta")
         for u in list(_CAP_CACHE)[:-300]:
             _CAP_CACHE.pop(u, None)
     for u in urls_cap:
@@ -1684,25 +1695,49 @@ def fuente_oficial_ok() -> bool:
     return bool(c["ok"] and c["completo"] and time.monotonic() - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S)
 
 
-def obtener_alertas_smn_cacheadas() -> list:
+_SMN_HILO = None
+ESPERA_PRIMERA_LECTURA_S = 8.0
+
+
+def _refrescar_smn() -> None:
+    """Se ejecuta en segundo plano: ningun usuario espera a que el SMN responda."""
     c = _SMN_CACHE
-    ttl = SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S
-    if c["ts"] and time.monotonic() - c["ts"] < ttl:
-        return c["data"] if time.monotonic() - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
-    with _SMN_LOCK:  # una sola consulta al SMN a la vez, aunque lleguen muchos usuarios juntos
+    try:
+        alertas, completo = _consultar_alertas_smn()
         ahora = time.monotonic()
-        if c["ts"] and ahora - c["ts"] < (SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S):
-            return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
-        try:
-            alertas, completo = _consultar_alertas_smn()
-            c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="", problemas=list(_SMN_PROBLEMAS))
-            if _SMN_PROBLEMAS:
-                print(f"[smn] lectura incompleta: {'; '.join(_SMN_PROBLEMAS)}")
-        except Exception as exc:
-            detalle = _describir_error(exc)
-            print(f"[smn] no se pudo consultar las alertas: {detalle}")
-            c.update(ts=ahora, ok=False, error=detalle, problemas=list(_SMN_PROBLEMAS) or [detalle])  # conserva el ultimo dato bueno, que vence a los 30 min
-        return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
+        c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="", problemas=list(_SMN_PROBLEMAS))
+        if _SMN_PROBLEMAS:
+            print(f"[smn] lectura incompleta: {'; '.join(_SMN_PROBLEMAS)}")
+    except Exception as exc:
+        detalle = _describir_error(exc)
+        print(f"[smn] no se pudo consultar las alertas: {detalle}")
+        c.update(ts=time.monotonic(), ok=False, error=detalle, problemas=list(_SMN_PROBLEMAS) or [detalle])  # conserva el ultimo dato bueno
+    finally:
+        _SMN_LOCK.release()
+
+
+def precalentar_alertas_smn() -> None:
+    global _SMN_HILO
+    if _SMN_CACHE["ts"] == 0.0 and _SMN_LOCK.acquire(blocking=False):
+        _SMN_HILO = threading.Thread(target=_refrescar_smn, daemon=True)
+        _SMN_HILO.start()
+
+
+def obtener_alertas_smn_cacheadas() -> list:
+    """Devuelve al instante el ultimo dato bueno (si tiene menos de 30 min) y, si hace falta, lo renueva en segundo plano.
+    Solo la primerisima vez se espera la lectura (hasta 8 s)."""
+    global _SMN_HILO
+    c = _SMN_CACHE
+    primera = c["ts"] == 0.0
+    ttl = SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S
+    if primera or time.monotonic() - c["ts"] >= ttl:
+        if _SMN_LOCK.acquire(blocking=False):  # una sola consulta al SMN a la vez
+            _SMN_HILO = threading.Thread(target=_refrescar_smn, daemon=True)
+            _SMN_HILO.start()
+        if primera and _SMN_HILO is not None:
+            _SMN_HILO.join(timeout=ESPERA_PRIMERA_LECTURA_S)
+    vigente = c["ok_ts"] and time.monotonic() - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S
+    return c["data"] if vigente else []
 
 
 def _probar_url_smn(etiqueta: str, url: str, user_agent: str) -> dict:
