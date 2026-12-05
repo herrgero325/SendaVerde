@@ -41,6 +41,7 @@ let esDiaMeteorologico = 1;
 let precip1hMm = 0.0;
 let precip24hMm = 0.0;
 let alertaSMNActiva = { nivel: "ninguna", texto: "sin avisos" };
+let smnFuenteOficial = false; // true solo si el servidor pudo leer las alertas oficiales del SMN completas
 let estadoSolar = { elevacion: 45, azimut: 0, esDeNocheReal: false, modoEfectivoNoche: false, texto: "" };
 
 // Sesion autenticada con token Bearer real y username

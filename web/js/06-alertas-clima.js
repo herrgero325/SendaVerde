@@ -5,31 +5,19 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
   try {
     const resSMN = await fetch(`${API_BASE}/api/alerta-smn?_t=` + Date.now());
     if (resSMN.ok) {
-      const alertas = await resSMN.json();
-      if (Array.isArray(alertas) && alertas.length > 0) {
-        // El servidor ya filtra: solo llegan alertas que nombran a Rivadavia/America/noroeste bonaerense.
-        const relevante = alertas[0];
-
-        if (relevante) {
-          const tituloRaw = JSON.stringify(relevante).toLowerCase();
-          const lvl = Number(relevante.level || 0);
-          let nivel = "amarilla";
-          let prefijo = "Alerta amarilla del SMN";
-          if (tituloRaw.includes("roja") || lvl === 5) {
-            nivel = "roja";
-            prefijo = "Alerta roja del SMN";
-          } else if (tituloRaw.includes("naranja") || lvl === 4) {
-            nivel = "naranja";
-            prefijo = "Alerta naranja del SMN";
-          }
-
-          let fenomeno = "por tormentas";
-          if (tituloRaw.includes("lluvia")) fenomeno = "por lluvias";
-          else if (tituloRaw.includes("viento")) fenomeno = "por vientos";
-          else if (tituloRaw.includes("calor")) fenomeno = "por calor extremo";
-
-          detectada = { nivel, texto: `${prefijo} ${fenomeno}` };
-        }
+      const datos = await resSMN.json();
+      const alertas = Array.isArray(datos) ? datos : datos.alertas || [];
+      smnFuenteOficial = !Array.isArray(datos) && datos.fuenteOficial === true;
+      if (alertas.length > 0) {
+        // El servidor ya filtra: solo llegan alertas vigentes cuya zona incluye a America (por coordenadas).
+        const al = alertas[0];
+        const nivel = ["roja", "naranja", "amarilla"].includes(al.nivel) ? al.nivel : "amarilla";
+        const fenomeno = al.fenomeno || "fenomenos meteorologicos";
+        const texto =
+          al.tipo === "advertencia"
+            ? `Advertencia del SMN por ${fenomeno}`
+            : `Alerta ${nivel} del SMN por ${fenomeno}`;
+        detectada = { nivel, texto };
       }
     }
   } catch (_) {}
@@ -45,7 +33,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
     } else if (maxCalor >= 35) {
       detectada = { nivel: "amarilla", texto: "Aviso estimado: calor intenso" };
     } else {
-      detectada = { nivel: "ninguna", texto: "sin avisos" };
+      detectada = { nivel: "ninguna", texto: smnFuenteOficial ? "sin alertas" : "sin avisos" };
     }
   }
 
@@ -54,7 +42,7 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
 
   const badgeEl = document.getElementById("clima-alerta-badge");
   if (badgeEl) {
-    badgeEl.textContent = alertaSMNActiva.nivel === "ninguna" ? "Sin avisos" : alertaSMNActiva.texto;
+    badgeEl.textContent = alertaSMNActiva.nivel === "ninguna" ? (smnFuenteOficial ? "Sin alertas" : "Sin avisos") : alertaSMNActiva.texto;
     badgeEl.className = "clima-alerta-pill";
     if (alertaSMNActiva.nivel === "amarilla") badgeEl.classList.add("alerta-amarilla");
     else if (alertaSMNActiva.nivel === "naranja" || alertaSMNActiva.nivel === "roja") badgeEl.classList.add("alerta-roja");
@@ -72,7 +60,7 @@ async function cargarNoticiasClimaticasArgentina() {
     alertaBox.innerHTML = `<strong>America - Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)} (${escapeHTML(lluviaResumen)}).`;
   } else {
     alertaBox.classList.remove("alerta-activa");
-    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> Sin avisos estimados (${escapeHTML(lluviaResumen)}). Las alertas oficiales estan en el mapa del SMN (mas abajo).`;
+    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> ${smnFuenteOficial ? "Sin alertas oficiales del SMN para la zona" : "No pudimos consultar las alertas oficiales del SMN en este momento. Sin avisos estimados"} (${escapeHTML(lluviaResumen)}). El mapa oficial esta mas abajo.`;
   }
 
   listaEl.innerHTML = `

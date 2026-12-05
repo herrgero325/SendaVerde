@@ -12,6 +12,7 @@ esta prueba falla), bloquea internet externo y simula la API. Verifica:
   4. un aporte enviado sin conexion se guarda y se manda solo al volver internet
   5. si la API esta "despertando" se muestra el aviso y se oculta cuando responde
   6. el reporte de agua exige GPS, respeta el radio de 200 m y envia el vocabulario del servidor
+  7. la app interpreta bien los estados de las alertas oficiales del SMN (alerta, sin alertas, no se pudo leer)
 """
 import functools
 import http.server
@@ -52,6 +53,7 @@ def servir():
 class ApiFalsa:
     def __init__(self, health_503=0):
         self.health_calls, self.health_503, self.posts, self.bodies = 0, health_503, [], {}
+        self.alerta_smn = None  # respuesta de /api/alerta-smn (None = {})
 
     def __call__(self, route, request):
         path = urlparse(request.url).path
@@ -59,6 +61,8 @@ class ApiFalsa:
             self.health_calls += 1
             if self.health_calls <= self.health_503:
                 return route.fulfill(status=503, body="waking")
+        if path == "/api/alerta-smn" and self.alerta_smn is not None:
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(self.alerta_smn))
         if path == "/api/auth/me":
             return route.fulfill(status=200, content_type="application/json",
                                  body=json.dumps({"email": USUARIO["email"], "username": USUARIO["username"]}))
@@ -208,6 +212,33 @@ def main():
         pg.wait_for_timeout(2000)
         toast = pg.inner_text("#toast-mensaje")
         chequear("sin GPS NO se envia nada y se pide activar la ubicacion", "/api/reportes/agua" not in api.bodies and "ubicacion" in toast, toast)
+        ctx.close()
+
+        print("7) Alertas oficiales del SMN: tres estados")
+        casos = [
+            ("alerta oficial vigente", {"fuenteOficial": True, "alertas": [{"tipo": "alerta", "nivel": "naranja", "fenomeno": "tormentas"}]},
+             "Alerta naranja del SMN por tormentas"),
+            ("advertencia oficial", {"fuenteOficial": True, "alertas": [{"tipo": "advertencia", "nivel": "amarilla", "fenomeno": "vientos"}]},
+             "Advertencia del SMN por vientos"),
+            ("el SMN confirma que no hay alertas", {"fuenteOficial": True, "alertas": []}, "sin alertas"),
+            ("no se pudo leer el SMN", {"fuenteOficial": False, "alertas": []}, "sin avisos"),
+            ("servidor viejo (lista sin formato nuevo)", [], "sin avisos"),
+        ]
+        for nombre, respuesta, esperado in casos:
+            api = ApiFalsa()
+            api.alerta_smn = respuesta
+            ctx, pg = pagina(b, base, api)
+            pg.evaluate("actualizarAlertaMeteorologicaAmerica(0, false)")
+            texto = pg.evaluate("alertaSMNActiva.texto")
+            chequear(f"{nombre} -> '{esperado}'", texto == esperado, texto)
+            ctx.close()
+        api = ApiFalsa()
+        api.alerta_smn = {"fuenteOficial": False, "alertas": []}
+        ctx, pg = pagina(b, base, api)
+        pg.evaluate("actualizarAlertaMeteorologicaAmerica(0, false)")
+        pg.evaluate("cargarNoticiasClimaticasArgentina()")
+        caja = pg.inner_text("#alerta-regional-box")
+        chequear("sin lectura del SMN, el panel lo dice con todas las letras", "No pudimos consultar las alertas oficiales" in caja, caja)
         ctx.close()
         b.close()
 

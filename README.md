@@ -82,6 +82,7 @@ Son scripts clásicos que comparten el mismo ámbito global y **se cargan en el 
 | `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Envío del código de verificación por correo. |
 | `TRUSTED_PROXY_HOPS` | Cuántos proxies de confianza hay delante de la API (en Render: `2`, Cloudflare + balanceador). Hace que el límite de tasa use la IP real del vecino y no se pueda falsear con `X-Forwarded-For`. Con `LOG_PROXY_IPS=true` se imprime en los logs la cadena de IPs para verificarlo. |
 | `VERIFY_SMN_SSL` | Verificación SSL al consultar el SMN (por defecto `true`). |
+| `SMN_RSS_ALERTAS_URL`, `SMN_RSS_TEMPERATURAS_URL` | Feeds RSS oficiales del SMN. Ya traen valores por defecto; solo se cambian si el SMN modifica las direcciones (la de alertas lleva el año en el nombre). |
 
 La clave de admin viaja **en un header**, nunca en la URL (las URLs quedan en los logs de acceso):
 

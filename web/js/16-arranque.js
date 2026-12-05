@@ -3,7 +3,7 @@
 async function prepararRespaldoOffline() {
   if ("serviceWorker" in navigator) {
     try {
-      await navigator.serviceWorker.register("sw.js?v=49");
+      await navigator.serviceWorker.register("sw.js?v=50");
     } catch (_) {}
   }
 }

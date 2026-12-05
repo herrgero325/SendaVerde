@@ -255,7 +255,7 @@ def test_smn_se_consulta_una_vez_aunque_entren_muchos_usuarios(monkeypatch):
     _reloj(monkeypatch, valor)
     m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
     llamadas = []
-    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: llamadas.append(1) or [{"title": "Rivadavia, Buenos Aires"}])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: (llamadas.append(1) or [{"title": "Rivadavia, Buenos Aires"}], True))
     for _ in range(100):
         assert m.obtener_alertas_smn_cacheadas() == [{"title": "Rivadavia, Buenos Aires"}]
     assert len(llamadas) == 1
@@ -268,7 +268,7 @@ def test_smn_caido_no_deja_alertas_viejas_para_siempre(monkeypatch):
     valor = [5000.0]
     _reloj(monkeypatch, valor)
     m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
-    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: [{"title": "Rivadavia, Buenos Aires"}])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([{"title": "Rivadavia, Buenos Aires"}], True))
     assert m.obtener_alertas_smn_cacheadas()                     # hay alerta
     def caido():
         raise TimeoutError("SMN no responde")
@@ -281,9 +281,9 @@ def test_smn_caido_no_deja_alertas_viejas_para_siempre(monkeypatch):
 
 def test_el_endpoint_del_smn_devuelve_lista(client, monkeypatch):
     m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
-    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: [])
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([], True))
     r = client.get("/api/alerta-smn")
-    assert r.status_code == 200 and r.json() == []
+    assert r.status_code == 200 and r.json() == {"fuenteOficial": True, "alertas": []}
 
 
 # ---------------- cache de /api/estado ----------------
@@ -350,6 +350,7 @@ def test_los_vecinos_corrigen_la_sombra_de_dia_mucho_mas_que_de_noche(client, an
 def test_diagnostico_del_smn_es_solo_para_admin(client, monkeypatch):
     monkeypatch.setattr(m, "ADMIN_KEY", "clave-admin-de-prueba")
     monkeypatch.setattr(m, "_probar_url_smn", lambda etiqueta, url, ua: {"prueba": etiqueta, "url": url, "estado": 403})
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([], True))
     assert client.get("/api/admin/smn").status_code == 403
     ok = client.get("/api/admin/smn", headers={"X-Admin-Key": "clave-admin-de-prueba"})
     assert ok.status_code == 200 and len(ok.json()["pruebas"]) == 3 and "ultimo_error" in ok.json()["cache"]
@@ -362,16 +363,18 @@ def test_el_error_del_smn_queda_registrado_con_su_codigo(monkeypatch, capsys):
     m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[], error="")
 
     def prohibido():
-        raise urllib.error.HTTPError(m.SMN_URL_ALERTAS, 403, "Forbidden", {}, None)
+        raise urllib.error.HTTPError(m.SMN_URLS_RSS[0], 403, "Forbidden", {}, None)
 
     monkeypatch.setattr(m, "_consultar_alertas_smn", prohibido)
     assert m.obtener_alertas_smn_cacheadas() == []
     assert "HTTPError HTTP 403" in capsys.readouterr().out and m._SMN_CACHE["error"] == "HTTPError HTTP 403"
 
 
-def test_la_app_no_afirma_que_no_hay_alertas_oficiales():
+def test_la_app_solo_dice_sin_alertas_si_pudo_leer_el_smn():
     for js in (RAIZ / "web" / "js").glob("*.js"):
-        assert not re.search(r"sin alertas", js.read_text(encoding="utf-8"), re.I), js.name
+        for n, linea in enumerate(js.read_text(encoding="utf-8").splitlines(), 1):
+            if re.search(r"sin alertas", linea, re.I):
+                assert "smnFuenteOficial" in linea, f"{js.name}:{n} afirma 'sin alertas' sin depender de que el SMN se haya podido leer"
     assert not re.search(r"sin alertas?\b", (RAIZ / "web" / "index.html").read_text(encoding="utf-8"), re.I)
 
 
@@ -389,5 +392,152 @@ def test_si_una_prueba_del_diagnostico_falla_igual_responde(client, monkeypatch)
         raise ConnectionResetError("el SMN corto la conexion")
 
     monkeypatch.setattr(m, "_probar_url_smn", roto)
+    monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([], True))
     r = client.get("/api/admin/smn", headers={"X-Admin-Key": "clave-admin-de-prueba"})
     assert r.status_code == 200 and all(p["error"] == "ConnectionResetError" for p in r.json()["pruebas"])
+
+
+# ---------------- alertas oficiales del SMN (formato CAP real: la zona viene como POLIGONO) ----------------
+import http.server  # noqa: E402
+import threading  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+
+POLI_AMERICA = "-35.2,-63.3 -35.2,-62.6 -35.8,-62.6 -35.8,-63.3"            # rodea al pueblo
+POLI_CORDILLERA = "-28.8,-69.26 -28.68,-69.22 -28.52,-69.14 -28.44,-69 -28.6,-68.72"  # poligono real de una alerta de zonda
+
+
+def cap_xml(poligono=POLI_AMERICA, evento="Tormenta", severidad="Severe", desde=None, hasta=None, estado="Actual",
+            tipo="Alert", ident="urn:oid:A1", refs="", area_desc="", titulo=None):
+    ahora = datetime.now(m.TZ_AR)
+    desde = desde or ahora - timedelta(hours=1)
+    hasta = hasta or ahora + timedelta(hours=6)
+    poli = f"<polygon>{poligono}</polygon>" if poligono else ""
+    ref = f"<references>{refs}</references>" if refs else ""
+    return (
+        f'<?xml version="1.0"?><alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>{ident}</identifier>'
+        f"<sender>smn@smn.gob.ar</sender><sent>{ahora.isoformat()}</sent><status>{estado}</status><msgType>{tipo}</msgType>"
+        f"<scope>Public</scope>{ref}<info><language>es-AR</language><category>Met</category><event>{evento}</event>"
+        f"<urgency>Future</urgency><severity>{severidad}</severity><certainty>Likely</certainty><onset>{desde.isoformat()}</onset>"
+        f"<expires>{hasta.isoformat()}</expires><senderName>Servicio Meteorologico Nacional</senderName>"
+        f"<headline>{titulo or evento}</headline><description>El area sera afectada</description>"
+        f"<area><areaDesc>{area_desc}</areaDesc>{poli}</area></info></alert>"
+    )
+
+
+def locales(*xmls):
+    alertas = []
+    for x in xmls:
+        alertas += m._parsear_alertas_cap(m._xml_seguro(x.encode("utf-8")), "https://ssl.smn.gob.ar/feeds/CAP/xml_generados/x.xml")
+    return m._alertas_vigentes_y_locales(alertas, datetime.now(m.TZ_AR))
+
+
+def test_alerta_con_poligono_que_incluye_al_pueblo_se_muestra():
+    r = locales(cap_xml())
+    assert len(r) == 1 and r[0]["nivel"] == "naranja" and r[0]["fenomeno"] == "tormentas" and r[0]["tipo"] == "alerta"
+
+
+def test_alerta_con_poligono_lejano_no_se_muestra():
+    assert locales(cap_xml(POLI_CORDILLERA, evento="Viento Zonda")) == []
+
+
+def test_alertas_vencidas_futuras_lejanas_o_de_prueba_no_se_muestran():
+    ahora = datetime.now(m.TZ_AR)
+    assert locales(cap_xml(hasta=ahora - timedelta(minutes=5))) == []
+    assert locales(cap_xml(desde=ahora + timedelta(days=2), hasta=ahora + timedelta(days=3))) == []
+    assert locales(cap_xml(estado="Test")) == []
+    assert len(locales(cap_xml(desde=ahora + timedelta(hours=5), hasta=ahora + timedelta(hours=20)))) == 1  # empieza hoy: si
+
+
+def test_una_actualizacion_o_cancelacion_deja_sin_efecto_a_la_alerta_anterior():
+    original = cap_xml(ident="urn:oid:A1")
+    assert locales(original, cap_xml(ident="urn:oid:A2", tipo="Cancel", refs="smn@smn.gob.ar,urn:oid:A1,2026-12-04T10:00:00-03:00")) == []
+    actualizada = cap_xml(ident="urn:oid:A2", tipo="Update", severidad="Extreme", refs="smn@smn.gob.ar,urn:oid:A1,2026-12-04T10:00:00-03:00")
+    r = locales(original, actualizada)
+    assert len(r) == 1 and r[0]["nivel"] == "roja"
+
+
+def test_si_el_texto_dice_el_color_se_respeta_y_si_no_se_usa_la_severidad():
+    assert locales(cap_xml(severidad="Severe", titulo="Alerta amarilla por tormentas"))[0]["nivel"] == "amarilla"
+    assert locales(cap_xml(severidad="Moderate"))[0]["nivel"] == "amarilla"
+    assert locales(cap_xml(severidad="Extreme"))[0]["nivel"] == "roja"
+
+
+def test_respaldo_por_nombre_de_zona_cuando_no_hay_poligono():
+    assert len(locales(cap_xml(poligono="", area_desc="Buenos Aires: Rivadavia, Trenque Lauquen"))) == 1
+    assert locales(cap_xml(poligono="", area_desc="Chubut: Comodoro Rivadavia")) == []
+
+
+def test_un_xml_con_entidades_externas_se_rechaza():
+    with pytest.raises(ValueError):
+        m._xml_seguro(b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "y">]><a>&x;</a>')
+
+
+class _FeedFalso:
+    """Servidor local que imita el RSS del SMN y sus archivos CAP, y cuenta los pedidos."""
+
+    def __init__(self, archivos):
+        self.archivos, self.pedidos = archivos, {}
+        falso = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                falso.pedidos[self.path] = falso.pedidos.get(self.path, 0) + 1
+                cuerpo = falso.archivos.get(self.path)
+                if cuerpo is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(cuerpo.encode("utf-8"))
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def cerrar(self):
+        self.srv.shutdown()
+
+
+def _rss(base, rutas):
+    items = "".join(f"<item><title>Alerta</title><link>{base}{r}</link></item>" for r in rutas)
+    return f'<?xml version="1.0"?><rss version="2.0"><channel><title>SMN</title>{items}</channel></rss>'
+
+
+def test_lectura_completa_del_feed_descarga_cada_archivo_una_sola_vez(monkeypatch):
+    ahora = datetime.now(m.TZ_AR)
+    nuevo = f"/xml_generados/CAP_{ahora.strftime('%Y%m%d%H%M%S')}_Tormenta_Zona_alertas_alertas_1.xml"
+    viejo = f"/xml_generados/CAP_{(ahora - timedelta(days=10)).strftime('%Y%m%d%H%M%S')}_Zonda_Cordillera_alertas_alertas_1.xml"
+    falso = _FeedFalso({nuevo: cap_xml(), viejo: cap_xml(POLI_CORDILLERA)})
+    falso.archivos["/rss.xml"] = _rss(falso.base, [nuevo, viejo])
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/rss.xml"])
+        m._CAP_CACHE.clear()
+        alertas, completo = m._consultar_alertas_smn()
+        assert completo is True and len(alertas) == 1 and alertas[0]["fenomeno"] == "tormentas"
+        m._consultar_alertas_smn()
+        assert falso.pedidos[nuevo] == 1, "un archivo CAP ya leido no se vuelve a descargar"
+        assert viejo not in falso.pedidos, "los archivos de mas de 5 dias no se descargan"
+    finally:
+        falso.cerrar()
+
+
+def test_si_el_rss_no_responde_la_fuente_no_es_oficial_y_si_un_archivo_falla_la_lectura_es_incompleta(monkeypatch):
+    ahora = datetime.now(m.TZ_AR)
+    nuevo = f"/xml_generados/CAP_{ahora.strftime('%Y%m%d%H%M%S')}_Tormenta_Zona_alertas_alertas_2.xml"
+    roto = f"/xml_generados/CAP_{ahora.strftime('%Y%m%d%H%M%S')}_Lluvia_Zona_alertas_alertas_3.xml"  # el servidor da 404
+    falso = _FeedFalso({nuevo: cap_xml()})
+    falso.archivos["/rss.xml"] = _rss(falso.base, [nuevo, roto])
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/rss.xml"])
+        m._CAP_CACHE.clear()
+        alertas, completo = m._consultar_alertas_smn()
+        assert len(alertas) == 1 and completo is False       # muestra lo que pudo leer, pero no afirma "sin alertas"
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/no-existe.xml"])
+        with pytest.raises(Exception):
+            m._consultar_alertas_smn()
+    finally:
+        falso.cerrar()

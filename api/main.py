@@ -13,8 +13,10 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
@@ -1417,20 +1419,45 @@ def enviar_feedback_vecino(
     return {"ok": True}
 
 
-SMN_URL_ALERTAS = "https://ws.smn.gob.ar/alerts/type/AL"
-SMN_URL_CAP = "https://ssl.smn.gob.ar/CAP/AR.php"  # feed oficial CAP registrado por Argentina ante la OMM
+# Feeds oficiales del SMN (lista publicada en https://www.smn.gob.ar/rss). Cada feed RSS enlaza a archivos CAP (XML)
+# con la zona afectada como POLIGONO de coordenadas (el campo areaDesc viene vacio): se usa la ubicacion del pueblo.
+SMN_URLS_RSS = [
+    u.strip()
+    for u in (
+        os.getenv("SMN_RSS_ALERTAS_URL", "https://ssl.smn.gob.ar/feeds/CAP/rss_alertaCAP_nuevo_2026.xml"),
+        os.getenv("SMN_RSS_TEMPERATURAS_URL", "https://ssl.smn.gob.ar/feeds/CAP/oladecalor/rss_ola_calor_nuevo.xml"),
+    )
+    if u.strip()
+]
+SMN_URL_CAP = "https://ssl.smn.gob.ar/CAP/AR.php"  # indice historico registrado ante la OMM (solo para diagnostico)
 SMN_TTL_OK_S = 120            # con respuesta valida: se consulta al SMN como maximo cada 2 min, sin importar cuantos usuarios haya
 SMN_TTL_ERROR_S = 30          # si fallo: se reintenta a los 30 s
 SMN_MAX_ANTIGUEDAD_S = 30 * 60  # si el SMN deja de responder, no se muestran alertas de mas de 30 min de antiguedad
-_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "data": [], "error": ""}
+SMN_MAX_CAP_POR_CONSULTA = 40
+SMN_MAX_ANTIGUEDAD_ARCHIVO_DIAS = 5   # los archivos CAP llevan la fecha en el nombre: los viejos no se descargan
+SMN_ANTICIPACION_H = 24       # se muestran alertas que empiezan dentro de las proximas 24 h
+_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "completo": False, "data": [], "error": ""}
 _SMN_LOCK = threading.Lock()
+_CAP_CACHE: dict = {}  # url -> alertas ya leidas (los archivos CAP no cambian: se descargan una sola vez)
 
-# Un alerta es "local" si nombra al partido de Rivadavia, a America o a la zona noroeste de Buenos Aires.
-# Rivadavia y America existen en otras provincias/paises: por eso se exige que el mismo alerta nombre a Buenos Aires,
-# y se descartan los homonimos conocidos (Comodoro Rivadavia, America del Sur, etc.).
+_PUNTOS_PUEBLO = [
+    ((BOUNDS_AMERICA["min_lat"] + BOUNDS_AMERICA["max_lat"]) / 2, (BOUNDS_AMERICA["min_lon"] + BOUNDS_AMERICA["max_lon"]) / 2),
+    (BOUNDS_AMERICA["min_lat"], BOUNDS_AMERICA["min_lon"]),
+    (BOUNDS_AMERICA["min_lat"], BOUNDS_AMERICA["max_lon"]),
+    (BOUNDS_AMERICA["max_lat"], BOUNDS_AMERICA["min_lon"]),
+    (BOUNDS_AMERICA["max_lat"], BOUNDS_AMERICA["max_lon"]),
+]
+
+# Respaldo cuando una alerta SI trae nombre de zona: debe nombrar a Rivadavia/America/noroeste bonaerense Y a Buenos Aires,
+# descartando homonimos (Comodoro Rivadavia, America del Sur, etc.).
 _ALERTA_LOCAL_RE = re.compile(r"\b(rivadavia|america|noroeste (?:de la provincia )?de buenos aires)\b")
 _ALERTA_HOMONIMOS_RE = re.compile(
     r"comodoro rivadavia|bernardino rivadavia|america (?:del sur|latina|central|del norte)|(?:sud|norte|centro|latino|ibero)america"
+)
+_FENOMENOS = (
+    ("tormenta", "tormentas"), ("lluvia", "lluvias"), ("nevad", "nevadas"), ("zonda", "viento zonda"),
+    ("viento", "vientos"), ("calor", "temperaturas extremas (calor)"), ("frio", "frio extremo"), ("helada", "heladas"),
+    ("granizo", "granizo"), ("niebla", "niebla"),
 )
 
 
@@ -1439,6 +1466,7 @@ def _sin_acentos(texto: str) -> str:
 
 
 def alerta_es_local(alerta) -> bool:
+    """Coincidencia por NOMBRE de zona (respaldo; el SMN suele informar la zona como poligono)."""
     texto = _ALERTA_HOMONIMOS_RE.sub(" ", _sin_acentos(json.dumps(alerta, ensure_ascii=False)))
     coincidencia = _ALERTA_LOCAL_RE.search(texto)
     if not coincidencia:
@@ -1448,13 +1476,192 @@ def alerta_es_local(alerta) -> bool:
     return "buenos aires" in texto or "bonaerense" in texto
 
 
-def _consultar_alertas_smn() -> list:
+def _xml_seguro(datos: bytes):
+    """Parsea XML de una fuente externa sin permitir DTD/entidades (evita ataques de expansion de entidades)."""
+    mayus = datos.upper()
+    if len(datos) > 2_000_000 or b"<!DOCTYPE" in mayus or b"<!ENTITY" in mayus:
+        raise ValueError("XML no permitido")
+    return ET.fromstring(datos)
+
+
+def _tag(el) -> str:
+    return el.tag.rsplit("}", 1)[-1].lower() if isinstance(el.tag, str) else ""
+
+
+def _hijos(el, nombre: str) -> list:
+    return [h for h in el if _tag(h) == nombre]
+
+
+def _texto(el, nombre: str) -> str:
+    h = _hijos(el, nombre)
+    return (h[0].text or "").strip() if h else ""
+
+
+def _poligono_cap(texto: str) -> list:
+    """CAP: 'lat,lon lat,lon ...'"""
+    puntos = []
+    try:
+        for par in texto.split():
+            lat, lon = par.split(",")
+            puntos.append((float(lat), float(lon)))
+    except ValueError:
+        return []
+    return puntos if len(puntos) >= 3 else []
+
+
+def _punto_en_poligono(lat: float, lon: float, poligono: list) -> bool:
+    dentro, j = False, len(poligono) - 1
+    for i in range(len(poligono)):
+        yi, xi = poligono[i]
+        yj, xj = poligono[j]
+        if (yi > lat) != (yj > lat) and lon < (xj - xi) * (lat - yi) / (yj - yi) + xi:
+            dentro = not dentro
+        j = i
+    return dentro
+
+
+def _fecha_cap(texto: str):
+    try:
+        f = datetime.fromisoformat(texto.strip())
+    except ValueError:
+        return None
+    return f if f.tzinfo else f.replace(tzinfo=TZ_AR)
+
+
+def _parsear_alertas_cap(raiz, url: str = "") -> list:
+    alertas = []
+    for al in raiz.iter():
+        if _tag(al) != "alert":
+            continue
+        infos = _hijos(al, "info")
+        if not infos:
+            continue
+        inf = next((i for i in infos if _texto(i, "language").lower().startswith("es")), infos[0])
+        areas = []
+        for ar in _hijos(inf, "area"):
+            polis = [p for p in (_poligono_cap(h.text or "") for h in _hijos(ar, "polygon")) if p]
+            areas.append({"desc": _texto(ar, "areadesc"), "poligonos": polis})
+        alertas.append({
+            "id": _texto(al, "identifier"), "estado": _texto(al, "status").lower(), "tipo_msg": _texto(al, "msgtype").lower(),
+            "referencias": _texto(al, "references"), "evento": _texto(inf, "event"), "severidad": _texto(inf, "severity").lower(),
+            "titulo": _texto(inf, "headline"), "descripcion": _texto(inf, "description")[:500],
+            "desde": _texto(inf, "onset") or _texto(al, "sent"), "hasta": _texto(inf, "expires"), "areas": areas, "url": url,
+        })
+    return alertas
+
+
+def _alerta_toca_pueblo(a: dict) -> bool:
+    for area in a["areas"]:
+        for poli in area["poligonos"]:
+            if any(_punto_en_poligono(lat, lon, poli) for lat, lon in _PUNTOS_PUEBLO):
+                return True
+        if area["desc"] and alerta_es_local({"zona": area["desc"]}):
+            return True
+    return False
+
+
+def _normalizar_alerta(a: dict) -> dict:
+    texto = _sin_acentos(f'{a["titulo"]} {a["descripcion"]}')
+    explicito = re.search(r"(?:alerta|nivel)\s+(roj[oa]|naranja|amarill[oa])", texto)
+    if explicito:
+        nivel = {"r": "roja", "n": "naranja", "a": "amarilla"}[explicito.group(1)[0]]
+    else:
+        nivel = {"extreme": "roja", "severe": "naranja"}.get(a["severidad"], "amarilla")
+    evento = _sin_acentos(a["evento"] or a["titulo"])
+    fenomeno = next((nombre for clave, nombre in _FENOMENOS if clave in evento), (a["evento"] or "fenomeno meteorologico").lower())
+    tipo = "advertencia" if re.search(r"advertencia", _sin_acentos(f'{a["url"]} {a["titulo"]} {a["evento"]}')) else "alerta"
+    return {"tipo": tipo, "nivel": nivel, "fenomeno": fenomeno, "evento": a["evento"], "titulo": a["titulo"], "desde": a["desde"], "hasta": a["hasta"]}
+
+
+def _alertas_vigentes_y_locales(alertas: list, ahora: datetime) -> list:
+    reemplazadas = set()  # una actualizacion o cancelacion deja sin efecto a la alerta que referencia
+    for a in alertas:
+        if a["tipo_msg"] in ("update", "cancel"):
+            for ref in a["referencias"].split():
+                partes = ref.split(",")
+                if len(partes) >= 2:
+                    reemplazadas.add(partes[1])
+    salida = []
+    for a in alertas:
+        if a["estado"] not in ("actual", "") or a["tipo_msg"] == "cancel" or a["id"] in reemplazadas:
+            continue
+        hasta, desde = _fecha_cap(a["hasta"]), _fecha_cap(a["desde"])
+        if hasta and hasta < ahora:
+            continue
+        if desde and desde > ahora + timedelta(hours=SMN_ANTICIPACION_H):
+            continue
+        if _alerta_toca_pueblo(a):
+            salida.append(_normalizar_alerta(a))
+    return salida
+
+
+def _urls_cap_recientes(texto_rss: str, url_rss: str, ahora: datetime) -> list:
+    urls = []
+    for u in re.findall(r"https?://[^\s\"'<>]+\.xml", texto_rss):
+        if u == url_rss or u in urls:
+            continue
+        marca = re.search(r"CAP_(\d{14})_", u)  # fecha de emision en el nombre del archivo
+        if marca:
+            try:
+                emitido = datetime.strptime(marca.group(1), "%Y%m%d%H%M%S").replace(tzinfo=TZ_AR)
+                if ahora - emitido > timedelta(days=SMN_MAX_ANTIGUEDAD_ARCHIVO_DIAS):
+                    continue
+            except ValueError:
+                pass
+        urls.append(u)
+    return urls[:SMN_MAX_CAP_POR_CONSULTA]
+
+
+def _descargar_smn(url: str, limite: int = 400_000) -> bytes:
     ssl_ctx = ssl.create_default_context() if VERIFY_SMN_SSL else ssl._create_unverified_context()
-    req = urllib.request.Request(SMN_URL_ALERTAS, headers={"User-Agent": "SendaVerdeAmerica/1.9.4"})
+    req = urllib.request.Request(url, headers={"User-Agent": "SendaVerdeAmerica/1.9.4"})
     with urllib.request.urlopen(req, timeout=5, context=ssl_ctx) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    items = data if isinstance(data, list) else data.get("alerts", [])
-    return [al for al in items if alerta_es_local(al)]
+        return resp.read(limite)
+
+
+def _consultar_alertas_smn() -> tuple:
+    """Devuelve (alertas_locales_vigentes, lectura_completa). Lanza error si ningun feed respondio."""
+    ahora = datetime.now(TZ_AR)
+    todas, urls_cap, feeds_ok, ultimo_error = [], [], 0, None
+    for url_rss in SMN_URLS_RSS:
+        try:
+            datos = _descargar_smn(url_rss, 2_000_000)
+            raiz = _xml_seguro(datos)
+        except Exception as exc:
+            ultimo_error = exc
+            continue
+        feeds_ok += 1
+        todas.extend(_parsear_alertas_cap(raiz, url_rss))  # por si el feed trae el CAP dentro
+        urls_cap.extend(u for u in _urls_cap_recientes(datos.decode("utf-8", "replace"), url_rss, ahora) if u not in urls_cap)
+    if feeds_ok == 0:
+        raise ultimo_error or RuntimeError("no hay feeds del SMN configurados")
+    completo = feeds_ok == len(SMN_URLS_RSS)
+
+    nuevas = [u for u in urls_cap if u not in _CAP_CACHE]
+    if nuevas:
+        def leer(u):
+            return u, _parsear_alertas_cap(_xml_seguro(_descargar_smn(u)), u)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futuros = [pool.submit(leer, u) for u in nuevas]
+            try:
+                for fut in as_completed(futuros, timeout=15):
+                    try:
+                        u, alertas = fut.result()
+                        _CAP_CACHE[u] = alertas
+                    except Exception:
+                        completo = False  # un archivo no se pudo leer: la lectura no es completa
+            except Exception:
+                completo = False
+        for u in list(_CAP_CACHE)[:-300]:
+            _CAP_CACHE.pop(u, None)
+    for u in urls_cap:
+        todas.extend(_CAP_CACHE.get(u, []))
+    return _alertas_vigentes_y_locales(todas, ahora), completo
+
+
+def fuente_oficial_ok() -> bool:
+    c = _SMN_CACHE
+    return bool(c["ok"] and c["completo"] and time.monotonic() - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S)
 
 
 def obtener_alertas_smn_cacheadas() -> list:
@@ -1467,7 +1674,8 @@ def obtener_alertas_smn_cacheadas() -> list:
         if c["ts"] and ahora - c["ts"] < (SMN_TTL_OK_S if c["ok"] else SMN_TTL_ERROR_S):
             return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
         try:
-            c.update(data=_consultar_alertas_smn(), ts=ahora, ok_ts=ahora, ok=True, error="")
+            alertas, completo = _consultar_alertas_smn()
+            c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="")
         except Exception as exc:
             detalle = type(exc).__name__ + (f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else "")
             print(f"[smn] no se pudo consultar las alertas: {detalle}")
@@ -1500,19 +1708,22 @@ def _probar_url_smn(etiqueta: str, url: str, user_agent: str) -> dict:
 def diagnostico_smn(request: Request, x_admin_key: Optional[str] = Header(default=None)):
     """Muestra que responde el SMN desde este servidor (el del hosting puede estar bloqueado)."""
     exigir_admin(x_admin_key)
-    navegador = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
     pruebas = []
-    for etiqueta, url, ua in (
-        ("feed actual", SMN_URL_ALERTAS, "SendaVerdeAmerica/1.9.4"),
-        ("feed actual como navegador", SMN_URL_ALERTAS, navegador),
-        ("feed oficial CAP", SMN_URL_CAP, "SendaVerdeAmerica/1.9.4"),
-    ):
+    destinos = [(f"feed RSS {n}", u, "SendaVerdeAmerica/1.9.4") for n, u in enumerate(SMN_URLS_RSS, 1)]
+    destinos.append(("indice CAP historico", SMN_URL_CAP, "SendaVerdeAmerica/1.9.4"))
+    for etiqueta, url, ua in destinos:
         try:
             pruebas.append(_probar_url_smn(etiqueta, url, ua))
         except Exception as exc:  # una prueba que falla no debe tirar el diagnostico entero
             pruebas.append({"prueba": etiqueta, "url": url, "estado": None, "error": type(exc).__name__})
+    try:  # lectura completa tal como la hace la app, sin usar la cache
+        alertas, completo = _consultar_alertas_smn()
+        lectura = {"ok": True, "completa": completo, "alertas_locales": alertas}
+    except Exception as exc:
+        lectura = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
     return {
-        "cache": {"ok": _SMN_CACHE["ok"], "ultimo_error": _SMN_CACHE["error"], "alertas_locales": len(_SMN_CACHE["data"])},
+        "cache": {"ok": _SMN_CACHE["ok"], "completo": _SMN_CACHE["completo"], "ultimo_error": _SMN_CACHE["error"], "alertas_locales": len(_SMN_CACHE["data"])},
+        "lectura_ahora": lectura,
         "pruebas": pruebas,
     }
 
@@ -1520,7 +1731,9 @@ def diagnostico_smn(request: Request, x_admin_key: Optional[str] = Header(defaul
 @app.get("/api/alerta-smn")
 @limiter.limit("30/minute")
 def proxy_alerta_smn(request: Request):
-    return obtener_alertas_smn_cacheadas()
+    alertas = obtener_alertas_smn_cacheadas()
+    # fuenteOficial: True solo si se pudo leer el SMN completo; asi la app distingue "sin alertas" de "no pude consultar".
+    return {"fuenteOficial": fuente_oficial_ok(), "alertas": alertas}
 
 
 ESTADO_TTL_S = 5.0  # con muchos usuarios a la vez, la base se consulta como maximo cada 5 s
