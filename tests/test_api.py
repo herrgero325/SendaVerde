@@ -283,7 +283,7 @@ def test_el_endpoint_del_smn_devuelve_lista(client, monkeypatch):
     m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
     monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([], True))
     r = client.get("/api/alerta-smn")
-    assert r.status_code == 200 and r.json() == {"fuenteOficial": True, "alertas": []}
+    assert r.status_code == 200 and r.json() == {"fuenteOficial": True, "alertas": [], "detalle": []}
 
 
 # ---------------- cache de /api/estado ----------------
@@ -541,3 +541,51 @@ def test_si_el_rss_no_responde_la_fuente_no_es_oficial_y_si_un_archivo_falla_la_
             m._consultar_alertas_smn()
     finally:
         falso.cerrar()
+
+
+def test_la_huella_de_la_clave_admin_coincide_con_la_que_calcula_el_usuario():
+    import hashlib
+
+    clave = "una-clave-de-prueba-de-64-caracteres-0123456789abcdef0123456789abcdef"
+    assert m.huella_clave_admin(clave) == hashlib.sha256(clave.encode()).hexdigest()[:8]
+    assert len(m.huella_clave_admin(clave)) == 8 and clave not in m.huella_clave_admin(clave)
+
+
+# El feed REAL de alertas del SMN en un momento sin alertas: solo metadatos del canal, ningun <item>.
+RSS_REAL_VACIO = """<?xml-stylesheet type="text/xsl" href="https://ssl.smn.gob.ar/feeds/CAP/estilo_cap_2026.xsl"?>
+<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom" version="2.0">
+<channel><title>Ultimos Avisos publicados por el Servicio Meteorologico Nacional (SMN) de Argentina</title>
+<link>https://ssl.smn.gob.ar/CAP/AR-12.php/</link><description>Alertas CAP publicadas por el SMN</description>
+<dc:publisher>Servicio Meteorologico Nacional (SMN) de Argentina</dc:publisher><language>es</language>
+<copyright>Copyright 2025 SMN | Licencia CC BY 4.0.</copyright>
+<atom:link href="https://ssl.smn.gob.ar/CAP/AR-12.php" rel="self" type="application/rss+xml"/>
+<pubDate>Sat, 05 Dec 2026 21:00:01 GMT</pubDate><lastBuildDate>Sat, 05 Dec 2026 21:00:01 GMT</lastBuildDate></channel></rss>"""
+
+
+def test_el_feed_real_vacio_se_lee_como_sin_alertas_confirmado_por_el_smn(monkeypatch):
+    falso = _FeedFalso({"/rss.xml": RSS_REAL_VACIO})
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/rss.xml"])
+        m._CAP_CACHE.clear()
+        assert m._consultar_alertas_smn() == ([], True)
+    finally:
+        falso.cerrar()
+
+
+def test_si_un_feed_secundario_falla_se_informa_cual_y_no_se_afirma_sin_alertas(client, monkeypatch):
+    falso = _FeedFalso({"/principal.xml": RSS_REAL_VACIO})  # /calor.xml no existe: el servidor responde 404
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/principal.xml", falso.base + "/calor.xml"])
+        m._CAP_CACHE.clear()
+        m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, completo=False, data=[], error="", problemas=[])
+        r = client.get("/api/alerta-smn").json()
+        assert r["fuenteOficial"] is False and r["alertas"] == []
+        assert r["detalle"] == ["calor.xml: HTTPError HTTP 404"], r["detalle"]
+    finally:
+        falso.cerrar()
+        m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, completo=False, data=[], error="", problemas=[])
+
+
+def test_la_app_cita_la_fuente_de_las_alertas_cc_by():
+    html = (RAIZ / "web" / "index.html").read_text(encoding="utf-8")
+    assert "Servicio Meteorologico Nacional (SMN), licencia CC BY 4.0" in html

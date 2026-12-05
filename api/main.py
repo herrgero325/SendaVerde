@@ -48,6 +48,18 @@ COMERCIOS_PATH = ROOT_DIR / "web" / "comercios.json"
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "").strip()
 ADMIN_KEY = os.getenv("SENDAVERDE_ADMIN_KEY", "").strip()
+
+
+def huella_clave_admin(clave: str) -> str:
+    """Resumen NO reversible de la clave (8 caracteres de su SHA-256): sirve para comprobar que Render tiene la misma clave
+    que uno cree haber puesto, sin escribir la clave en ningun lado."""
+    return hashlib.sha256(clave.encode("utf-8")).hexdigest()[:8]
+
+
+print(
+    "[admin] SENDAVERDE_ADMIN_KEY: "
+    + (f"configurada, largo={len(ADMIN_KEY)}, huella={huella_clave_admin(ADMIN_KEY)}" if ADMIN_KEY else "NO configurada (los endpoints /api/admin/* responden 403)")
+)
 # Cantidad de proxies de confianza DELANTE de la app que agregan su entrada a X-Forwarded-For.
 # En Render son 2 (Cloudflare + balanceador). Con 0 se usa la IP que informa el servidor.
 # La IP real del vecino es la que queda a esa distancia desde la DERECHA: lo que el cliente
@@ -1436,7 +1448,8 @@ SMN_MAX_ANTIGUEDAD_S = 30 * 60  # si el SMN deja de responder, no se muestran al
 SMN_MAX_CAP_POR_CONSULTA = 40
 SMN_MAX_ANTIGUEDAD_ARCHIVO_DIAS = 5   # los archivos CAP llevan la fecha en el nombre: los viejos no se descargan
 SMN_ANTICIPACION_H = 24       # se muestran alertas que empiezan dentro de las proximas 24 h
-_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "completo": False, "data": [], "error": ""}
+_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "completo": False, "data": [], "error": "", "problemas": []}
+_SMN_PROBLEMAS: list = []  # que feed o archivo fallo en la ultima lectura (se muestra en /api/alerta-smn, sin datos sensibles)
 _SMN_LOCK = threading.Lock()
 _CAP_CACHE: dict = {}  # url -> alertas ya leidas (los archivos CAP no cambian: se descargan una sola vez)
 
@@ -1619,16 +1632,22 @@ def _descargar_smn(url: str, limite: int = 400_000) -> bytes:
         return resp.read(limite)
 
 
+def _describir_error(exc: Exception) -> str:
+    return type(exc).__name__ + (f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else "")
+
+
 def _consultar_alertas_smn() -> tuple:
     """Devuelve (alertas_locales_vigentes, lectura_completa). Lanza error si ningun feed respondio."""
     ahora = datetime.now(TZ_AR)
     todas, urls_cap, feeds_ok, ultimo_error = [], [], 0, None
+    _SMN_PROBLEMAS.clear()
     for url_rss in SMN_URLS_RSS:
         try:
             datos = _descargar_smn(url_rss, 2_000_000)
             raiz = _xml_seguro(datos)
         except Exception as exc:
             ultimo_error = exc
+            _SMN_PROBLEMAS.append(f"{url_rss.rsplit('/', 1)[-1]}: {_describir_error(exc)}")
             continue
         feeds_ok += 1
         todas.extend(_parsear_alertas_cap(raiz, url_rss))  # por si el feed trae el CAP dentro
@@ -1648,8 +1667,9 @@ def _consultar_alertas_smn() -> tuple:
                     try:
                         u, alertas = fut.result()
                         _CAP_CACHE[u] = alertas
-                    except Exception:
+                    except Exception as exc:
                         completo = False  # un archivo no se pudo leer: la lectura no es completa
+                        _SMN_PROBLEMAS.append(f"archivo CAP: {_describir_error(exc)}")
             except Exception:
                 completo = False
         for u in list(_CAP_CACHE)[:-300]:
@@ -1675,11 +1695,13 @@ def obtener_alertas_smn_cacheadas() -> list:
             return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
         try:
             alertas, completo = _consultar_alertas_smn()
-            c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="")
+            c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="", problemas=list(_SMN_PROBLEMAS))
+            if _SMN_PROBLEMAS:
+                print(f"[smn] lectura incompleta: {'; '.join(_SMN_PROBLEMAS)}")
         except Exception as exc:
-            detalle = type(exc).__name__ + (f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else "")
+            detalle = _describir_error(exc)
             print(f"[smn] no se pudo consultar las alertas: {detalle}")
-            c.update(ts=ahora, ok=False, error=detalle)  # conserva el ultimo dato bueno, que vence a los 30 min
+            c.update(ts=ahora, ok=False, error=detalle, problemas=list(_SMN_PROBLEMAS) or [detalle])  # conserva el ultimo dato bueno, que vence a los 30 min
         return c["data"] if ahora - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S else []
 
 
@@ -1733,7 +1755,8 @@ def diagnostico_smn(request: Request, x_admin_key: Optional[str] = Header(defaul
 def proxy_alerta_smn(request: Request):
     alertas = obtener_alertas_smn_cacheadas()
     # fuenteOficial: True solo si se pudo leer el SMN completo; asi la app distingue "sin alertas" de "no pude consultar".
-    return {"fuenteOficial": fuente_oficial_ok(), "alertas": alertas}
+    # detalle: que feed fallo y con que error (vacio si todo anduvo). Sin datos sensibles: sirve para diagnosticar sin claves.
+    return {"fuenteOficial": fuente_oficial_ok(), "alertas": alertas, "detalle": _SMN_CACHE["problemas"]}
 
 
 ESTADO_TTL_S = 5.0  # con muchos usuarios a la vez, la base se consulta como maximo cada 5 s
