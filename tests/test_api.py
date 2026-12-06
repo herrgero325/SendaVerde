@@ -286,7 +286,7 @@ def test_el_endpoint_del_smn_devuelve_lista(client, monkeypatch):
     m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, data=[])
     monkeypatch.setattr(m, "_consultar_alertas_smn", lambda: ([], True))
     r = client.get("/api/alerta-smn")
-    assert r.status_code == 200 and r.json() == {"fuenteOficial": True, "alertas": [], "detalle": []}
+    assert r.status_code == 200 and r.json() == {"fuenteOficial": True, "fuentes": {"alertas": True, "temperaturas": True}, "alertas": [], "detalle": []}
 
 
 # ---------------- cache de /api/estado ----------------
@@ -583,6 +583,7 @@ def test_si_un_feed_secundario_falla_se_informa_cual_y_no_se_afirma_sin_alertas(
         m._SMN_CACHE.update(ts=0.0, ok_ts=0.0, ok=False, completo=False, data=[], error="", problemas=[])
         r = client.get("/api/alerta-smn").json()
         assert r["fuenteOficial"] is False and r["alertas"] == []
+        assert r["fuentes"] == {"alertas": True, "temperaturas": False}  # alertas y advertencias OK; temperaturas extremas no
         assert r["detalle"] == ["calor.xml: HTTPError HTTP 404"], r["detalle"]
     finally:
         falso.cerrar()
@@ -637,3 +638,51 @@ def test_el_precalentamiento_lee_el_smn_al_arrancar_sin_bloquear(monkeypatch):
     assert time.perf_counter() - inicio < 0.5
     m._SMN_HILO.join(2)
     assert m.obtener_alertas_smn_cacheadas() == [{"x": 9}]
+
+
+def test_si_el_feed_principal_anda_y_el_de_calor_se_cuelga_se_sabe_que_solo_falta_el_calor(monkeypatch):
+    falso = _FeedFalso({"/principal.xml": RSS_REAL_VACIO})
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/principal.xml", falso.base + "/calor.xml"])
+        m._CAP_CACHE.clear()
+        m._FEED_CACHE.clear()
+        alertas, completo = m._consultar_alertas_smn()
+        assert alertas == [] and completo is False
+        assert m._SMN_FUENTES == {"alertas": True, "temperaturas": False}
+        assert falso.pedidos["/calor.xml"] == 2, "cada feed se reintenta una vez"
+    finally:
+        falso.cerrar()
+
+
+def test_un_archivo_de_alerta_que_falla_invalida_solo_su_producto(monkeypatch):
+    ahora = datetime.now(m.TZ_AR)
+    nombre = f"/xml_generados/CAP_{ahora.strftime('%Y%m%d%H%M%S')}_Temperatura_Zona_alertas_alertas_1.xml"
+    falso = _FeedFalso({"/principal.xml": RSS_REAL_VACIO})                      # sin alertas
+    falso.archivos["/calor.xml"] = _rss(falso.base, [nombre])                   # una alerta de calor cuyo archivo da 404
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/principal.xml", falso.base + "/calor.xml"])
+        m._CAP_CACHE.clear()
+        m._FEED_CACHE.clear()
+        _, completo = m._consultar_alertas_smn()
+        assert completo is False and m._SMN_FUENTES == {"alertas": True, "temperaturas": False}
+    finally:
+        falso.cerrar()
+
+
+def test_una_falla_pasajera_de_un_feed_usa_lo_ultimo_leido_por_menos_de_30_minutos(monkeypatch):
+    valor = [50000.0]
+    _reloj(monkeypatch, valor)
+    falso = _FeedFalso({"/principal.xml": RSS_REAL_VACIO, "/calor.xml": RSS_REAL_VACIO})
+    try:
+        monkeypatch.setattr(m, "SMN_URLS_RSS", [falso.base + "/principal.xml", falso.base + "/calor.xml"])
+        m._CAP_CACHE.clear()
+        m._FEED_CACHE.clear()
+        assert m._consultar_alertas_smn() == ([], True)
+        del falso.archivos["/calor.xml"]                       # el feed de calor deja de responder un rato
+        valor[0] += 10 * 60
+        alertas, completo = m._consultar_alertas_smn()
+        assert completo is True and "se usan datos de hace 10 min" in m._SMN_PROBLEMAS[0]
+        valor[0] += 25 * 60                                    # ...pero pasada la media hora ya no se confia en el dato viejo
+        assert m._consultar_alertas_smn()[1] is False
+    finally:
+        falso.cerrar()

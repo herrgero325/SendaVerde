@@ -222,6 +222,7 @@ def main():
              "Advertencia del SMN por vientos"),
             ("el SMN confirma que no hay alertas", {"fuenteOficial": True, "alertas": []}, "sin alertas"),
             ("no se pudo leer el SMN", {"fuenteOficial": False, "alertas": []}, "sin avisos"),
+            ("solo falta temperaturas extremas", {"fuenteOficial": False, "fuentes": {"alertas": True, "temperaturas": False}, "alertas": []}, "sin avisos"),
             ("servidor viejo (lista sin formato nuevo)", [], "sin avisos"),
         ]
         for nombre, respuesta, esperado in casos:
@@ -239,6 +240,15 @@ def main():
         pg.evaluate("cargarNoticiasClimaticasArgentina()")
         caja = pg.inner_text("#alerta-regional-box")
         chequear("sin lectura del SMN, el panel lo dice con todas las letras", "No pudimos consultar las alertas oficiales" in caja, caja)
+        ctx.close()
+        api = ApiFalsa()
+        api.alerta_smn = {"fuenteOficial": False, "fuentes": {"alertas": True, "temperaturas": False}, "alertas": []}
+        ctx, pg = pagina(b, base, api)
+        pg.evaluate("actualizarAlertaMeteorologicaAmerica(0, false)")
+        pg.evaluate("cargarNoticiasClimaticasArgentina()")
+        caja = pg.inner_text("#alerta-regional-box")
+        chequear("si solo falta calor, el panel dice que no hay alertas ni advertencias y avisa lo que no pudo consultar",
+                 "Sin alertas ni advertencias del SMN" in caja and "temperaturas extremas" in caja, caja)
         ctx.close()
         b.close()
 

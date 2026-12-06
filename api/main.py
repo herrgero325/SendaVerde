@@ -1450,9 +1450,13 @@ SMN_MAX_ANTIGUEDAD_S = 30 * 60  # si el SMN deja de responder, no se muestran al
 SMN_MAX_CAP_POR_CONSULTA = 40
 SMN_MAX_ANTIGUEDAD_ARCHIVO_DIAS = 5   # los archivos CAP llevan la fecha en el nombre: los viejos no se descargan
 SMN_ANTICIPACION_H = 24       # se muestran alertas que empiezan dentro de las proximas 24 h
-_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "completo": False, "data": [], "error": "", "problemas": []}
+_SMN_CACHE = {"ts": 0.0, "ok_ts": 0.0, "ok": False, "completo": False, "data": [], "error": "", "problemas": [], "fuentes": {"alertas": False, "temperaturas": False}}
 _SMN_PROBLEMAS: list = []  # que feed o archivo fallo en la ultima lectura (se muestra en /api/alerta-smn, sin datos sensibles)
 _SMN_LOCK = threading.Lock()
+SMN_TIMEOUT_FEED_S = 12.0     # los feeds RSS a veces tardan desde Render: mas paciencia y un reintento
+SMN_STALE_FEED_S = 30 * 60    # si un feed falla un momento, se usa lo ultimo que se leyo de el (si tiene menos de 30 min)
+_FEED_CACHE: dict = {}        # url_rss -> {"ok_ts", "inline", "urls"}
+_SMN_FUENTES = {"alertas": False, "temperaturas": False}  # que producto se pudo leer completo en la ultima lectura
 _CAP_CACHE: dict = {}  # url -> alertas ya leidas (los archivos CAP no cambian: se descargan una sola vez)
 
 _PUNTOS_PUEBLO = [
@@ -1638,25 +1642,52 @@ def _describir_error(exc: Exception) -> str:
     return type(exc).__name__ + (f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else "")
 
 
-def _consultar_alertas_smn() -> tuple:
-    """Devuelve (alertas_locales_vigentes, lectura_completa). Lanza error si ningun feed respondio."""
-    ahora = datetime.now(TZ_AR)
-    todas, urls_cap, feeds_ok, ultimo_error = [], [], 0, None
-    _SMN_PROBLEMAS.clear()
-    for url_rss in SMN_URLS_RSS:
+def _leer_feed(url_rss: str, ahora: datetime) -> tuple:
+    """(alertas_dentro_del_feed, urls_de_archivos_CAP) con un reintento."""
+    ultimo = None
+    for _ in range(2):
         try:
-            datos = _descargar_smn(url_rss, 2_000_000)
-            raiz = _xml_seguro(datos)
+            datos = _descargar_smn(url_rss, 2_000_000, timeout=SMN_TIMEOUT_FEED_S)
+            return _parsear_alertas_cap(_xml_seguro(datos), url_rss), _urls_cap_recientes(datos.decode("utf-8", "replace"), url_rss, ahora)
+        except Exception as exc:
+            ultimo = exc
+    raise ultimo
+
+
+def _consultar_alertas_smn() -> tuple:
+    """Devuelve (alertas_locales_vigentes, lectura_completa). Lanza error si ningun feed respondio.
+    El primer feed es el de alertas y advertencias; los siguientes (temperaturas extremas) cuentan por separado."""
+    if not SMN_URLS_RSS:
+        raise RuntimeError("no hay feeds del SMN configurados")
+    ahora, mono = datetime.now(TZ_AR), time.monotonic()
+    todas, urls_cap, origen_cap, ultimo_error, feed_ok = [], [], {}, None, []
+    _SMN_PROBLEMAS.clear()
+    with ThreadPoolExecutor(max_workers=len(SMN_URLS_RSS)) as pool:
+        futuros = [(u, pool.submit(_leer_feed, u, ahora)) for u in SMN_URLS_RSS]
+    for idx, (url_rss, fut) in enumerate(futuros):
+        nombre = url_rss.rsplit("/", 1)[-1]
+        try:
+            dentro, urls = fut.result()
+            _FEED_CACHE[url_rss] = {"ok_ts": mono, "inline": dentro, "urls": urls}
+            feed_ok.append(True)
         except Exception as exc:
             ultimo_error = exc
-            _SMN_PROBLEMAS.append(f"{url_rss.rsplit('/', 1)[-1]}: {_describir_error(exc)}")
-            continue
-        feeds_ok += 1
-        todas.extend(_parsear_alertas_cap(raiz, url_rss))  # por si el feed trae el CAP dentro
-        urls_cap.extend(u for u in _urls_cap_recientes(datos.decode("utf-8", "replace"), url_rss, ahora) if u not in urls_cap)
-    if feeds_ok == 0:
-        raise ultimo_error or RuntimeError("no hay feeds del SMN configurados")
-    completo = feeds_ok == len(SMN_URLS_RSS)
+            previo = _FEED_CACHE.get(url_rss)
+            if previo and mono - previo["ok_ts"] < SMN_STALE_FEED_S:  # falla pasajera: se usa lo ultimo leido
+                dentro, urls = previo["inline"], previo["urls"]
+                _SMN_PROBLEMAS.append(f"{nombre}: {_describir_error(exc)} (se usan datos de hace {int((mono - previo['ok_ts']) // 60)} min)")
+                feed_ok.append(True)
+            else:
+                _SMN_PROBLEMAS.append(f"{nombre}: {_describir_error(exc)}")
+                feed_ok.append(False)
+                continue
+        todas.extend(dentro)
+        for u in urls:
+            if u not in urls_cap:
+                urls_cap.append(u)
+                origen_cap[u] = idx
+    if not any(feed_ok):
+        raise ultimo_error or RuntimeError("ningun feed del SMN respondio")
 
     nuevas = [u for u in urls_cap if u not in _CAP_CACHE]
     if nuevas:
@@ -1670,24 +1701,28 @@ def _consultar_alertas_smn() -> tuple:
             raise ultimo
 
         with ThreadPoolExecutor(max_workers=6) as pool:
-            futuros = {pool.submit(leer, u): u for u in nuevas}
+            futuros_cap = {pool.submit(leer, u): u for u in nuevas}
             try:
-                for fut in as_completed(futuros, timeout=30):
+                for fut in as_completed(futuros_cap, timeout=30):
                     try:
                         u, alertas = fut.result()
                         _CAP_CACHE[u] = alertas
                     except Exception as exc:
-                        completo = False  # un archivo no se pudo leer: la lectura no es completa
+                        u = futuros_cap[fut]
+                        feed_ok[origen_cap.get(u, 0)] = False  # un archivo de ese producto no se pudo leer: no se afirma "sin alertas"
                         # el nombre del archivo trae el fenomeno y la zona (p. ej. ..._Zonda_Cordillera_...): sirve para saber de que alerta se trata
-                        _SMN_PROBLEMAS.append(f"{futuros[fut].rsplit('/', 1)[-1]}: {_describir_error(exc)}")
+                        _SMN_PROBLEMAS.append(f"{u.rsplit('/', 1)[-1]}: {_describir_error(exc)}")
             except Exception:
-                completo = False
+                for u in nuevas:
+                    if u not in _CAP_CACHE:
+                        feed_ok[origen_cap.get(u, 0)] = False
                 _SMN_PROBLEMAS.append("tiempo agotado leyendo los archivos de alerta")
         for u in list(_CAP_CACHE)[:-300]:
             _CAP_CACHE.pop(u, None)
     for u in urls_cap:
         todas.extend(_CAP_CACHE.get(u, []))
-    return _alertas_vigentes_y_locales(todas, ahora), completo
+    _SMN_FUENTES.update(alertas=feed_ok[0], temperaturas=all(feed_ok[1:]))
+    return _alertas_vigentes_y_locales(todas, ahora), all(feed_ok)
 
 
 def fuente_oficial_ok() -> bool:
@@ -1703,9 +1738,11 @@ def _refrescar_smn() -> None:
     """Se ejecuta en segundo plano: ningun usuario espera a que el SMN responda."""
     c = _SMN_CACHE
     try:
+        _SMN_FUENTES.update(alertas=False, temperaturas=False)
         alertas, completo = _consultar_alertas_smn()
         ahora = time.monotonic()
-        c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="", problemas=list(_SMN_PROBLEMAS))
+        fuentes = {"alertas": True, "temperaturas": True} if completo else dict(_SMN_FUENTES)
+        c.update(data=alertas, ts=ahora, ok_ts=ahora, ok=True, completo=completo, error="", problemas=list(_SMN_PROBLEMAS), fuentes=fuentes)
         if _SMN_PROBLEMAS:
             print(f"[smn] lectura incompleta: {'; '.join(_SMN_PROBLEMAS)}")
     except Exception as exc:
@@ -1791,7 +1828,10 @@ def proxy_alerta_smn(request: Request):
     alertas = obtener_alertas_smn_cacheadas()
     # fuenteOficial: True solo si se pudo leer el SMN completo; asi la app distingue "sin alertas" de "no pude consultar".
     # detalle: que feed fallo y con que error (vacio si todo anduvo). Sin datos sensibles: sirve para diagnosticar sin claves.
-    return {"fuenteOficial": fuente_oficial_ok(), "alertas": alertas, "detalle": _SMN_CACHE["problemas"]}
+    c = _SMN_CACHE
+    fresco = bool(c["ok"] and time.monotonic() - c["ok_ts"] < SMN_MAX_ANTIGUEDAD_S)
+    fuentes = c["fuentes"] if fresco else {"alertas": False, "temperaturas": False}  # que producto del SMN se pudo leer completo
+    return {"fuenteOficial": fuente_oficial_ok(), "fuentes": fuentes, "alertas": alertas, "detalle": c["problemas"]}
 
 
 ESTADO_TTL_S = 5.0  # con muchos usuarios a la vez, la base se consulta como maximo cada 5 s

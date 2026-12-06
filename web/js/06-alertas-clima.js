@@ -8,6 +8,8 @@ async function actualizarAlertaMeteorologicaAmerica(vientoKmh = 0, probTormentaP
       const datos = await resSMN.json();
       const alertas = Array.isArray(datos) ? datos : datos.alertas || [];
       smnFuenteOficial = !Array.isArray(datos) && datos.fuenteOficial === true;
+      const f = !Array.isArray(datos) && datos.fuentes ? datos.fuentes : {};
+      smnFuentes = smnFuenteOficial ? { alertas: true, temperaturas: true } : { alertas: f.alertas === true, temperaturas: f.temperaturas === true };
       if (alertas.length > 0) {
         // El servidor ya filtra: solo llegan alertas vigentes cuya zona incluye a America (por coordenadas).
         const al = alertas[0];
@@ -60,7 +62,7 @@ async function cargarNoticiasClimaticasArgentina() {
     alertaBox.innerHTML = `<strong>America - Rivadavia:</strong> ${escapeHTML(alertaSMNActiva.texto)} (${escapeHTML(lluviaResumen)}).`;
   } else {
     alertaBox.classList.remove("alerta-activa");
-    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> ${smnFuenteOficial ? "Sin alertas oficiales del SMN para la zona" : "No pudimos consultar las alertas oficiales del SMN en este momento. Sin avisos estimados"} (${escapeHTML(lluviaResumen)}). El mapa oficial esta mas abajo.`;
+    alertaBox.innerHTML = `<strong>America - Partido de Rivadavia:</strong> ${smnFuenteOficial ? "Sin alertas oficiales del SMN para la zona" : smnFuentes.alertas ? "Sin alertas ni advertencias del SMN para la zona. No pudimos consultar el aviso de temperaturas extremas" : "No pudimos consultar las alertas oficiales del SMN en este momento. Sin avisos estimados"} (${escapeHTML(lluviaResumen)}). El mapa oficial esta mas abajo.`;
   }
 
   listaEl.innerHTML = `
