@@ -132,6 +132,7 @@ def main():
         txt = pg.inner_text("#burbuja-ruta")
         chequear("se calcula la ruta y se muestra la tarjeta comparativa", "min" in txt and "Sombra" in txt, txt[:120])
         print("  RUTA:", " | ".join(txt.split("\n"))[:140])
+        chequear("la tarjeta de ruta muestra la sombra en palabras y sin porcentajes", "%" not in txt and re.search(r"Sombra (mucha|media|poca|casi nada)", txt), txt)
         chequear("sin errores tras rutear", not pg.errores, pg.errores)
         ctx.close()
 
@@ -249,6 +250,21 @@ def main():
         caja = pg.inner_text("#alerta-regional-box")
         chequear("si solo falta calor, el panel dice que no hay alertas ni advertencias y avisa lo que no pudo consultar",
                  "Sin alertas ni advertencias del SMN" in caja and "temperaturas extremas" in caja, caja)
+        ctx.close()
+
+        print("8) Datos honestos: refugios sin verificar")
+        ctx, pg = pagina(b, base, ApiFalsa(), reloj="2026-12-02T12:30:00-03:00")
+        pg.evaluate("filtroRapidoActivo = null; dibujarRefugiosAbiertos()")
+        siglas = pg.evaluate("Array.from(document.querySelectorAll('.pin-refugio-head')).map(e => e.textContent)")
+        chequear("los pines de refugios sin verificar no dicen AC ni H2O", len(siglas) > 0 and set(siglas) == {"REF"}, siglas)
+        pg.evaluate("abrirDrawerLugar({ ...refugios[0], esRefugio: true })")
+        badge, aviso, tags = pg.inner_text("#drawer-badge"), pg.inner_text("#drawer-colab-clima"), pg.inner_text("#drawer-tags")
+        chequear("la ficha dice 'Refugio sin verificar' y avisa", "sin verificar" in badge.lower() and "Datos sin verificar" in aviso, (badge, aviso))
+        chequear("la ficha NO afirma 'Abierto ahora' ni aire/agua", "Abierto ahora" not in tags and "sin confirmar" in tags, tags)
+        pg.evaluate("abrirDrawerLugar({ ...refugios[0], verificado: true, verificado_fecha: '2026-12-20', esRefugio: true })")
+        badge, tags = pg.inner_text("#drawer-badge"), pg.inner_text("#drawer-tags")
+        chequear("un refugio verificado se muestra como verificado, con su fecha", "Refugio verificado" in badge and "Verificado el 20/12/2026" in tags, (badge, tags))
+        chequear("sin errores en los refugios", not pg.errores, pg.errores)
         ctx.close()
         b.close()
 

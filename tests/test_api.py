@@ -686,3 +686,41 @@ def test_una_falla_pasajera_de_un_feed_usa_lo_ultimo_leido_por_menos_de_30_minut
         assert m._consultar_alertas_smn()[1] is False
     finally:
         falso.cerrar()
+
+
+# ---------------- honestidad de los datos que ve la gente ----------------
+def test_los_refugios_sin_confirmar_estan_marcados_y_con_nota_de_cautela():
+    import json
+
+    sys.path.insert(0, str(RAIZ / "scripts"))
+    from refugios_notas import anotar_refugio
+
+    refugios = json.loads((RAIZ / "web" / "refugios.json").read_text(encoding="utf-8"))
+    assert len(refugios) >= 1
+    for r in refugios:
+        assert isinstance(r.get("verificado"), bool), f"{r['id']}: falta el campo 'verificado'"
+        assert r.get("nota"), f"{r['id']}: falta la nota de cautela"
+        if r["verificado"]:
+            assert r.get("verificado_fecha"), f"{r['id']}: un refugio verificado necesita la fecha de verificacion"
+    # el generador y el archivo dicen lo mismo (regenerar los datos no pierde las notas)
+    for r in refugios:
+        if not r["verificado"]:
+            base = {k: v for k, v in r.items() if k not in ("verificado", "fuente", "nota")}
+            assert anotar_refugio(dict(base))["nota"] == r["nota"], r["id"]
+
+
+def test_la_app_no_muestra_porcentajes_de_sombra_inventados_ni_falsos():
+    archivos = list((RAIZ / "web" / "js").glob("*.js")) + [RAIZ / "web" / "index.html"]
+    for f in archivos:
+        txt = f.read_text(encoding="utf-8")
+        assert "70% de sombra" not in txt, f"{f.name}: frase con un porcentaje de sombra escrito a mano"
+        assert not re.search(r"\}%\s*sombra", txt, re.I), f"{f.name}: muestra un porcentaje de sombra como si fuera una medicion"
+        assert not re.search(r"Sombra\s*\$\{[^}]*\}%", txt), f"{f.name}: muestra un porcentaje de sombra como si fuera una medicion"
+    html = (RAIZ / "web" / "index.html").read_text(encoding="utf-8")
+    assert "Acerca de los datos" in html and "OpenStreetMap" in html and "Sentinel-2" in html
+
+
+def test_un_refugio_no_se_presenta_como_abierto_ahora_si_no_esta_verificado():
+    js = (RAIZ / "web" / "js" / "11-lugares-y-busqueda.js").read_text(encoding="utf-8")
+    assert "Abierto ahora" in js and "lugar.verificado === true" in js
+    assert not re.search(r'tag-item">Abierto ahora</span>\s*`;\s*colabBox', js), "el 'Abierto ahora' escrito a mano volvio"

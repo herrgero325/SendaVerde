@@ -205,6 +205,21 @@ function actualizarEstadoSolarYAlertas() {
   }
 }
 
+// El "porcentaje" de sombra es un indice relativo estimado por satelite (no una medicion): se muestra en palabras.
+function describirSombra(pct) {
+  if (pct >= 70) return "mucha";
+  if (pct >= 40) return "media";
+  if (pct >= 15) return "poca";
+  return "casi nada";
+}
+
+function fraseComparacionSombra(pctRutaSombra, pctRutaDirecta) {
+  const dif = pctRutaSombra - pctRutaDirecta;
+  if (dif >= 15) return "Bastante mas sombra que la ruta directa (estimado)";
+  if (dif >= 5) return "Algo mas de sombra que la ruta directa (estimado)";
+  return "Sombra similar a la ruta directa (estimado)";
+}
+
 function calcularSombraArborea(arista) {
   const densidadCopa =
     reportesVecinos[arista.id] !== undefined ? reportesVecinos[arista.id] : arista.s;

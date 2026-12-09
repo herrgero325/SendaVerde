@@ -1420,3 +1420,42 @@ html, body, button, a, input, select, textarea, label {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---- Honestidad de datos: refugios sin verificar y fuentes ---- */
+.refugio-aviso {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(234, 179, 8, 0.14);
+  border: 1px solid rgba(234, 179, 8, 0.5);
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+.drawer-badge.sin-verificar {
+  background: rgba(234, 179, 8, 0.2);
+  border: 1px solid rgba(234, 179, 8, 0.6);
+}
+.comp-nota {
+  font-size: 0.78rem;
+  opacity: 0.85;
+}
+.acerca-datos {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.3);
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+.acerca-datos ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+}
+.acerca-datos li {
+  margin-bottom: 4px;
+}
+.hud-footer-nota {
+  text-align: center;
+  font-size: 0.68rem;
+  opacity: 0.7;
+  padding: 2px 8px 6px;
+}

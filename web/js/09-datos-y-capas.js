@@ -1,9 +1,9 @@
 async function cargarDatos() {
   try {
     const [resGrafo, resRefugios, resComercios] = await Promise.all([
-      fetch("grafo_america.json?v=52"),
-      fetch("refugios.json?v=52"),
-      fetch("comercios.json?v=52").catch(() => ({ ok: false }))
+      fetch("grafo_america.json?v=53"),
+      fetch("refugios.json?v=53"),
+      fetch("comercios.json?v=53").catch(() => ({ ok: false }))
     ]);
     grafo = await resGrafo.json();
     refugios = await resRefugios.json();

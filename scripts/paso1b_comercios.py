@@ -143,6 +143,11 @@ for nom, cat, la, lo, ai, ag, hor in obligatorios:
             "horario": hor
         })
 
+from refugios_notas import anotar_refugio  # marca los refugios como no verificados y agrega notas de cautela
+
+for _r in refugios:
+    anotar_refugio(_r)
+
 os.makedirs("web", exist_ok=True)
 with open("web/refugios.json", "w", encoding="utf-8") as f:
     json.dump(refugios, f, separators=(",", ":"), ensure_ascii=False)

@@ -112,6 +112,7 @@ function configurarEventos() {
         btn.classList.remove("activo");
       } else {
         filtroRapidoActivo = tipo;
+        if (refugios.some((r) => r.verificado !== true)) mostrarToast("El aire y el agua de los refugios todavia no estan verificados. Confirma antes de ir.");
         document.querySelectorAll(".quick-filtro").forEach((b) => b.classList.remove("activo"));
         btn.classList.add("activo");
       }
@@ -372,9 +373,9 @@ function configurarEventos() {
         mostrarToast("Toca donde estas en el mapa para llevarte al refugio fresco mas cercano.");
         return;
       }
-      const abiertos = refugios.filter(estaAbiertoAhora).map((r) => ({ nombre: r.nombre, lat: r.lat, lon: r.lon }));
+      const abiertos = refugios.filter(estaAbiertoAhora).map((r) => ({ nombre: r.nombre, lat: r.lat, lon: r.lon, verificado: r.verificado === true }));
       comercios.forEach((c) => {
-        if (reportesClimaComercios[c.id] === "si") abiertos.push({ nombre: `${c.n} (Climatizado)`, lat: c.lat, lon: c.lon });
+        if (reportesClimaComercios[c.id] === "si") abiertos.push({ nombre: `${c.n} (Climatizado)`, lat: c.lat, lon: c.lon, verificado: true }); // lo confirmo un vecino
       });
       if (abiertos.length === 0) return;
 
@@ -388,7 +389,8 @@ function configurarEventos() {
         }
       }
       const { arista } = aristaMasCercana([mejorRefugio.lat, mejorRefugio.lon]);
-      establecerDestino(mejorRefugio.nombre, mejorRefugio.lat, mejorRefugio.lon, arista);
+      establecerDestino(mejorRefugio.verificado ? mejorRefugio.nombre : `${mejorRefugio.nombre} (sin verificar)`, mejorRefugio.lat, mejorRefugio.lon, arista);
+      if (!mejorRefugio.verificado) mostrarToast("Refugio sin verificar: confirma que este abierto y con aire antes de ir.");
       calcularYRutar(true);
     };
 

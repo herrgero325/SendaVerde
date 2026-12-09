@@ -189,7 +189,7 @@ function renderizarBarraPasoAPaso(pasos) {
 }
 
 window.compartirWhatsApp = function (nombreDestino, porcentajeSombra, minutos, metros) {
-  const texto = `SendaVerde America : Recorrido desde ${origenObj.nombre} hasta ${nombreDestino} (${metros} m - ~${minutos} min - ${porcentajeSombra}% sombra). Ver ruta en el mapa: ${construirUrlCompartible()}`;
+  const texto = `SendaVerde America : Recorrido desde ${origenObj.nombre} hasta ${nombreDestino} (${metros} m - ~${minutos} min - sombra ${describirSombra(porcentajeSombra)}). Ver ruta en el mapa: ${construirUrlCompartible()}`;
   window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank", "noopener,noreferrer");
 };
 
@@ -268,12 +268,13 @@ function calcularYRutar(ajustarZoom = true) {
     <div class="comparativa-rutas-box">
       <div class="comp-fila">
         <span class="comp-swatch" style="background:#059669;"></span>
-        <span>Sombra ${statsSombra.pctSombra}% · ${statsSombra.minutos} min · ${diffMinTxt}</span>
+        <span>Sombra ${describirSombra(statsSombra.pctSombra)} · ${statsSombra.minutos} min · ${diffMinTxt}</span>
       </div>
       <div class="comp-fila">
         <span class="comp-swatch" style="background:#d97706;"></span>
-        <span>Directa ${statsDirecta.pctSombra}% · ${statsDirecta.minutos} min</span>
+        <span>Directa ${describirSombra(statsDirecta.pctSombra)} · ${statsDirecta.minutos} min</span>
       </div>
+      <div class="comp-fila comp-nota"><span>${fraseComparacionSombra(statsSombra.pctSombra, statsDirecta.pctSombra)}</span></div>
     </div>
     ${alertaAguaHtml}
     <div class="ruta-compacta-stats">

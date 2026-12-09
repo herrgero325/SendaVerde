@@ -1,6 +1,7 @@
 function abrirInspectorCuadra(arista, puntoExacto) {
   const sombraArb = calcularSombraArborea(arista);
   const pctSombra = Math.round(sombraArb * 100);
+  const palabraSombra = describirSombra(pctSombra).replace(/^./, (c) => c.toUpperCase());
   const tempEst = estimarTemperaturaPunto(sombraArb, arista.k || 0.5).toFixed(1);
   const vecesInundada = historialAnegamientos[arista.id] || 0;
   const repActivo = reportesAnegamientosActivos.find((r) => r.aristaId === arista.id && r.expira > Date.now()) || null;
@@ -28,7 +29,7 @@ function abrirInspectorCuadra(arista, puntoExacto) {
       <button class="btn-close" type="button" data-accion="cerrarInspector">Cerrar</button>
     </div>
     <div class="burbuja-metricas">
-      <div class="metrica-box"><span class="metrica-valor">${pctSombra}%</span><span class="metrica-label">Sombra</span></div>
+      <div class="metrica-box"><span class="metrica-valor">${escapeHTML(palabraSombra)}</span><span class="metrica-label">Sombra (est.)</span></div>
       <div class="metrica-box"><span class="metrica-valor">~${tempEst}°C</span><span class="metrica-label">Temp. est.</span></div>
       <div class="metrica-box"><span class="metrica-valor">${escapeHTML(evalTramo.categoria)}</span><span class="metrica-label">Agua</span></div>
     </div>

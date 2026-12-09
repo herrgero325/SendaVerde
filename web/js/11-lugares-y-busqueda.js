@@ -10,7 +10,7 @@ function dibujarRefugiosAbiertos() {
   else if (filtroRapidoActivo === "aire") abiertos = abiertos.filter((r) => Boolean(r.aire));
 
   abiertos.forEach((r) => {
-    const sigla = r.aire ? "AC" : r.agua ? "H2O" : "REF";
+    const sigla = r.verificado === true ? (r.aire ? "AC" : r.agua ? "H2O" : "REF") : "REF"; // AC/H2O solo si el dato esta verificado
     const icono = L.divIcon({
       className: "pin-refugio-wrap",
       html: `<div class="pin-refugio-head">${sigla}</div><span class="pin-refugio-tag">${escapeHTML(r.nombre)}</span>`,
@@ -178,18 +178,29 @@ function abrirDrawerLugar(lugar) {
   const tags = document.getElementById("drawer-tags");
   const colabBox = document.getElementById("drawer-colab-clima");
 
-  badge.textContent = lugar.esRefugio ? "Punto de Refresco Abierto" : "Comercio / Espacio local";
-  badge.className = lugar.esRefugio ? "drawer-badge" : "drawer-badge comercio";
+  badge.textContent = lugar.esRefugio ? (lugar.verificado === true ? "Refugio verificado" : "Refugio sin verificar") : "Comercio / Espacio local";
+  badge.className = lugar.esRefugio ? (lugar.verificado === true ? "drawer-badge" : "drawer-badge sin-verificar") : "drawer-badge comercio";
   document.getElementById("drawer-titulo").textContent = lugar.nombre;
   document.getElementById("drawer-subtitulo").textContent = lugar.categoria;
 
   if (lugar.esRefugio) {
-    tags.innerHTML = `
-      ${lugar.aire ? '<span class="tag-item">Ambiente climatizado</span>' : ""}
-      ${lugar.agua ? '<span class="tag-item">Agua potable disponible</span>' : ""}
-      <span class="tag-item">Abierto ahora</span>
-    `;
-    colabBox.innerHTML = "";
+    if (lugar.verificado === true) {
+      const [aa, mm, dd] = String(lugar.verificado_fecha || "").split("-");
+      tags.innerHTML = `
+        ${lugar.aire ? '<span class="tag-item">Ambiente climatizado</span>' : ""}
+        ${lugar.agua ? '<span class="tag-item">Agua potable disponible</span>' : ""}
+        <span class="tag-item">${estaAbiertoAhora(lugar) ? "Abierto ahora" : "Cerrado ahora"}</span>
+        ${dd ? `<span class="tag-item">Verificado el ${escapeHTML(`${dd}/${mm}/${aa}`)}</span>` : ""}
+      `;
+      colabBox.innerHTML = lugar.nota ? `<p class="refugio-aviso">${escapeHTML(lugar.nota)}</p>` : "";
+    } else {
+      tags.innerHTML = `
+        <span class="tag-item">Horario estimado</span>
+        <span class="tag-item">Aire acondicionado: sin confirmar</span>
+        <span class="tag-item">Agua: sin confirmar</span>
+      `;
+      colabBox.innerHTML = `<p class="refugio-aviso"><strong>Datos sin verificar.</strong> El horario y los servicios de este lugar son estimados por tipo de lugar. ${escapeHTML(lugar.nota || "Confirma antes de ir.")}</p>`;
+    }
   } else {
     const estado = reportesClimaComercios[lugar.id];
     const idSeguro = idSeguroJs(lugar.id);

@@ -128,7 +128,7 @@ function renderizarTarjetaHoyAmerica() {
   resumenEl.textContent = `${tempRed}° · Pico de sol 13:15 h · ${alertaStr}`;
 
   if (Math.max(tempAmbienteReal, termicaReal) >= 27) {
-    fraseEl.textContent = "Hoy 12 a 17 h calor fuerte; tu ruta a la plaza tiene 70% de sombra.";
+    fraseEl.textContent = "Hoy 12 a 17 h calor fuerte: busca veredas con sombra, lleva agua y evita el sol directo.";
   } else {
     fraseEl.textContent = "Jornada templada en America; elegi calles arboladas o tu camino mas directo.";
   }
@@ -175,7 +175,7 @@ function renderizarResumenSemanal() {
   ulSinSombra.innerHTML =
     sinSombra.length > 0
       ? sinSombra
-          .map((item) => `<li><strong>${escapeHTML(item.nombre)}</strong> (${Math.round(item.sombra * 100)}% sombra)</li>`)
+          .map((item) => `<li><strong>${escapeHTML(item.nombre)}</strong> (sombra ${describirSombra(Math.round(item.sombra * 100))})</li>`)
           .join("")
       : "<li>Sin datos de sombra cargados.</li>";
 }
