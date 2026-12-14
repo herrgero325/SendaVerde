@@ -195,9 +195,9 @@ function abrirDrawerLugar(lugar) {
       colabBox.innerHTML = lugar.nota ? `<p class="refugio-aviso">${escapeHTML(lugar.nota)}</p>` : "";
     } else {
       tags.innerHTML = `
-        <span class="tag-item">Horario estimado</span>
-        <span class="tag-item">Aire acondicionado: sin confirmar</span>
-        <span class="tag-item">Agua: sin confirmar</span>
+        <span class="tag-item tag-pendiente">Horario estimado</span>
+        <span class="tag-item tag-pendiente">Aire acondicionado: sin confirmar</span>
+        <span class="tag-item tag-pendiente">Agua: sin confirmar</span>
       `;
       colabBox.innerHTML = `<p class="refugio-aviso"><strong>Datos sin verificar.</strong> El horario y los servicios de este lugar son estimados por tipo de lugar. ${escapeHTML(lugar.nota || "Confirma antes de ir.")}</p>`;
     }

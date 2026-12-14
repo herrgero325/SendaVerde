@@ -72,9 +72,9 @@ class ApiFalsa:
         return route.fulfill(status=200, content_type="application/json", body="{}")
 
 
-def pagina(browser, base, api, logueado=False, reloj=None, gps=None):
+def pagina(browser, base, api, logueado=False, reloj=None, gps=None, tam=(390, 800)):
     opciones = {"permissions": ["geolocation"], "geolocation": {"latitude": gps[0], "longitude": gps[1]}} if gps else {}
-    ctx = browser.new_context(viewport={"width": 390, "height": 800}, service_workers="block", **opciones)
+    ctx = browser.new_context(viewport={"width": tam[0], "height": tam[1]}, service_workers="block", **opciones)
     ctx.route(re.compile(r"^https?://(?!127\.0\.0\.1)"), lambda r: r.abort())  # nada de internet real
     ctx.route("**/api/**", api)
     if logueado:
@@ -85,7 +85,8 @@ def pagina(browser, base, api, logueado=False, reloj=None, gps=None):
     pg.on("console", lambda m: pg.errores.append("csp: " + m.text[:200])
           if m.type == "error" and "Content Security Policy" in m.text else None)
     if reloj:
-        pg.clock.set_fixed_time(reloj)
+        # install (y no set_fixed_time): con la hora congelada Leaflet no termina nunca las animaciones del mapa
+        pg.clock.install(time=reloj)
     pg.goto(base + "/index.html")
     esperar(pg, "typeof grafo !== 'undefined' && !!grafo && !!grafo.aristas")
     return ctx, pg
@@ -265,6 +266,40 @@ def main():
         badge, tags = pg.inner_text("#drawer-badge"), pg.inner_text("#drawer-tags")
         chequear("un refugio verificado se muestra como verificado, con su fecha", "Refugio verificado" in badge and "Verificado el 20/12/2026" in tags, (badge, tags))
         chequear("sin errores en los refugios", not pg.errores, pg.errores)
+        ctx.close()
+
+        print("9) Celulares: la barra cabe y la ruta se ve")
+        ids = ["btn-estado-resumen", "btn-abrir-semanal", "btn-abrir-ajustes", "btn-emergencia-sos", "btn-usuario-gmail"]
+        js_fuera = "(ids) => ids.filter(id => { const r = document.getElementById(id).getBoundingClientRect(); return r.left < -0.5 || r.right > innerWidth + 0.5; })"
+        js_ruta = """() => {
+            const d = document.querySelector('.bottom-dock').getBoundingClientRect(), barra = document.querySelector('.hud-top').getBoundingClientRect();
+            let n = 0, tapados = 0, bajoBarra = 0, minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+            capaRutaGroup.getLayers().forEach(l => [].concat(l.getLatLngs()).forEach(ll => {
+              const p = map.latLngToContainerPoint(ll); n++;
+              if (p.y > d.top && p.x > d.left && p.x < d.right) tapados++;   // oculto de verdad: debajo del panel Y dentro de su ancho
+              if (p.y < barra.bottom) bajoBarra++;
+              minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+            }));
+            return { n, tapados, bajoBarra, extension: Math.max(maxX - minX, maxY - minY) };
+        }"""
+        for w, h in ((320, 640), (360, 740), (390, 844), (412, 915)):
+            ctx, pg = pagina(b, base, ApiFalsa(), reloj="2026-12-09T12:30:00-03:00", tam=(w, h))
+            fuera = pg.evaluate(js_fuera, ids)
+            chequear(f"{w}px: SOS, Ingresar, Ajustes y el resto de la barra caben en pantalla", not fuera, fuera)
+            if w == 390:  # en 360x740 casi no queda mapa libre (35 px) con el panel completo: ver la propuesta de panel reducido
+                for ia, iz in ((0, 1500), (10, 1974), (800, 100)):
+                    pg.evaluate("([ia, iz]) => { const A = grafo.aristas[ia].c[0], Z = grafo.aristas[iz].c[0]; establecerOrigen('A', A[0], A[1]); establecerDestino('B', Z[0], Z[1]); calcularYRutar(true); }", [ia, iz])
+                    pg.wait_for_timeout(1800)
+                    r = pg.evaluate(js_ruta)
+                    chequear(f"{w}px: la ruta {ia}->{iz} no queda tapada por el panel ni por la barra", r["tapados"] == 0 and r["bajoBarra"] == 0, r)
+                    if w == 390:
+                        chequear(f"{w}px: la ruta {ia}->{iz} no es un puntito (>= 80 px)", r["extension"] >= 80, r)
+            ctx.close()
+        ctx, pg = pagina(b, base, ApiFalsa(), reloj="2026-12-09T12:30:00-03:00", tam=(390, 844))
+        pg.evaluate("([ia, iz]) => { const A = grafo.aristas[ia].c[0], Z = grafo.aristas[iz].c[0]; establecerOrigen('A', A[0], A[1]); establecerDestino('B', Z[0], Z[1]); calcularYRutar(true); }", [0, 1500])
+        pg.wait_for_timeout(1500)
+        chequear("al empezar la ruta, la tarjeta 'Hoy' no se superpone con los avisos de la ruta", pg.locator("#tarjeta-hoy-america.oculto").count() == 1)
+        chequear("sin errores en pantallas de celular", not pg.errores, pg.errores)
         ctx.close()
         b.close()
 

@@ -178,6 +178,8 @@ function renderizarBarraPasoAPaso(pasos) {
     barra.classList.add("oculto");
     return;
   }
+  const tarjetaHoy = document.getElementById("tarjeta-hoy-america");
+  if (tarjetaHoy) tarjetaHoy.classList.add("oculto"); // los avisos de la ruta ocupan su lugar: no se pisan
   document.getElementById("paso-icono").textContent = pasos[0].icono;
   document.getElementById("paso-principal").textContent = pasos[0].principal;
   const secEl = document.getElementById("paso-secundario");
@@ -201,6 +203,37 @@ function construirPuntosDeTramos(tramos, inicio, fin) {
 }
 
 // --- 2. RUTAS DIRECTA Y SOMBRA EN COLORES DISTINTOS + TARJETA COMPARATIVA ---
+const ZOOM_MINIMO_RUTA = 13; // por debajo de esto el mapa deja de mostrar calles
+
+// Encuadra la ruta en la parte del mapa que realmente se ve: debajo de la barra superior y de los avisos, y por encima
+// del panel inferior. (Antes el margen era fijo y pensado para escritorio: en un celular la ruta quedaba diminuta y tapada.)
+function rellenoParaEncuadre() {
+  const visible = (sel) => {
+    const el = document.querySelector(sel);
+    return el && !el.classList.contains("oculto") && el.getClientRects().length > 0 ? el.getBoundingClientRect() : null;
+  };
+  const barra = visible(".hud-top");
+  const aviso = visible("#barra-paso-a-paso");
+  const panel = visible(".bottom-dock");
+  const arriba = Math.max(barra ? barra.bottom : 56, aviso ? aviso.bottom : 0) + 14;
+  const abajo = (panel ? window.innerHeight - panel.top : 24) + 14;
+  return { arriba, abajo, lados: 24 };
+}
+
+function encuadrarRuta(pts) {
+  const { arriba, abajo, lados } = rellenoParaEncuadre();
+  const limites = L.polyline(pts).getBounds();
+  const zoomQueEntra = map.getBoundsZoom(limites, false, L.point(lados * 2, arriba + abajo));
+  if (zoomQueEntra >= ZOOM_MINIMO_RUTA) {
+    map.fitBounds(limites, { paddingTopLeft: [lados, arriba], paddingBottomRight: [lados, abajo], maxZoom: 17 });
+  } else {
+    // En pantallas muy chicas casi no queda mapa libre: no alejamos el mapa hasta que no se vea nada;
+    // se mantiene una escala de barrio y se centra la ruta en la parte visible.
+    map.setView(limites.getCenter(), ZOOM_MINIMO_RUTA, { animate: false });
+    map.panBy([0, (abajo - arriba) / 2], { animate: false });
+  }
+}
+
 function calcularYRutar(ajustarZoom = true) {
   if (!origenObj || !destinoObj || !grafo) return;
 
@@ -249,9 +282,6 @@ function calcularYRutar(ajustarZoom = true) {
   pasosRutaActivos = generarPasosNavegacion(tramosActivos);
   renderizarBarraPasoAPaso(pasosRutaActivos);
 
-  if (ajustarZoom) {
-    map.fitBounds(L.polyline(ptsSombra).getBounds(), { padding: [155, 50] });
-  }
   cerrarInspector();
 
   const alertaAguaHtml = cruzaAguaActiva
@@ -286,4 +316,6 @@ function calcularYRutar(ajustarZoom = true) {
   document.getElementById("btn-wsp-ruta").onclick = () => {
     compartirWhatsApp(destinoObj.nombre, metricasActivas.pctSombra, metricasActivas.minutos, Math.round(metricasActivas.metros));
   };
+
+  if (ajustarZoom) encuadrarRuta([...ptsSombra, ...ptsDirecta]); // las dos rutas; despues de dibujar el panel, que es cuando tiene su altura final
 }
